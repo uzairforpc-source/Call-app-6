@@ -192,8 +192,8 @@ enum WhatsAppEmojiCategory: Int, CaseIterable, Identifiable {
     }
 }
 
-/// Loads bundled WhatsApp-style emoji metadata and slices 32x32 HD tiles on demand
-/// from compressed `whatsapp_emoji_sheet.webp` (2108x2108, 34 px cell pitch with 1 px margin),
+/// Loads bundled exact WhatsApp-for-Android emoji metadata and slices 64x64 HD tiles on demand
+/// from compressed `whatsapp_emoji_sheet.webp` (4092x3696, 66 px cell pitch with 1 px margin),
 /// decompressing once into Caches after install for fast launches.
 final class NotoEmojiStore: ObservableObject {
     static let shared = NotoEmojiStore()
@@ -210,7 +210,10 @@ final class NotoEmojiStore: ObservableObject {
     private var didStartLoad = false
 
     private static let recentsKey = "trrn.ios.notoEmojiRecents"
-    private static let cacheFileName = "whatsapp_emoji_sheet_hd_v1.png"
+    private static let cacheFileName = "whatsapp_emoji_sheet_wa_hd_v2.png"
+    private static let legacyCacheFileName = "whatsapp_emoji_sheet_hd_v1.png"
+    private static let tileSize: Int = 64
+    private static let cellPitch: Int = 66
     private static let defaultRecents = [
         "😂", "❤️", "👍", "😭", "🙏", "🔥", "😊", "🥰",
         "😍", "🤣", "✨", "👌", "🤝", "🎉", "💯", "🙌"
@@ -247,6 +250,11 @@ final class NotoEmojiStore: ObservableObject {
               let src = CGImageSourceCreateWithURL(sourceUrl as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: true] as CFDictionary) else {
             return nil
+        }
+
+        // Remove obsolete 32x32 Apple-style cache if present from an earlier install.
+        if let oldUrl = cacheDir?.appendingPathComponent(legacyCacheFileName), fm.fileExists(atPath: oldUrl.path) {
+            try? fm.removeItem(at: oldUrl)
         }
 
         // Uncompress once into Caches so subsequent app launches skip WebP decode.
@@ -368,7 +376,12 @@ final class NotoEmojiStore: ObservableObject {
         sheetLock.unlock()
         guard let cg else { return nil }
 
-        let cropRect = CGRect(x: sheetX * 34 + 1, y: sheetY * 34 + 1, width: 32, height: 32)
+        let cropRect = CGRect(
+            x: sheetX * Self.cellPitch + 1,
+            y: sheetY * Self.cellPitch + 1,
+            width: Self.tileSize,
+            height: Self.tileSize
+        )
         guard cropRect.maxX <= CGFloat(cg.width),
               cropRect.maxY <= CGFloat(cg.height),
               let cropped = cg.cropping(to: cropRect) else {
