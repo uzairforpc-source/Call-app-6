@@ -241,9 +241,8 @@ final class NotoEmojiStore: ObservableObject {
             return cg
         }
 
-        // Load compressed WebP bundle asset (falling back to PNG if ever present).
+        // Load compressed WebP bundle asset.
         let bundleUrl = Bundle.main.url(forResource: "whatsapp_emoji_sheet", withExtension: "webp")
-            ?? Bundle.main.url(forResource: "whatsapp_emoji_sheet_32", withExtension: "png")
         guard let sourceUrl = bundleUrl,
               let src = CGImageSourceCreateWithURL(sourceUrl as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: true] as CFDictionary) else {

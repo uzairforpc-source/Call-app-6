@@ -41,21 +41,28 @@ jobs:
           TRRN_KEY_ALIAS: ${{ secrets.TRRN_KEY_ALIAS }}
           TRRN_KEY_PASSWORD: ${{ secrets.TRRN_KEY_PASSWORD }}
         run: |
-          if [ -n "$TRRN_KEYSTORE_BASE64" ]; then
-            KS_PATH="$RUNNER_TEMP/trrn-signing.p12"
-            echo "$TRRN_KEYSTORE_BASE64" | tr -d ' \n\r' | base64 -d > "$KS_PATH"
-            echo "TRRN_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "Using signing keystore from GitHub Actions Secrets."
-            keytool -list -storetype PKCS12 -keystore "$KS_PATH" \
-              -storepass "${TRRN_KEYSTORE_PASSWORD}" \
-              -alias "${TRRN_KEY_ALIAS}" | grep -E "Alias|SHA256|SHA-256|Entry" || true
-          elif [ -f app/signing/trrn-debug.p12 ]; then
-            echo "::warning::TRRN_KEYSTORE_BASE64 secret is not configured yet. Falling back to repo keystore so this build succeeds. Add TRRN_KEYSTORE_BASE64, TRRN_KEYSTORE_PASSWORD, TRRN_KEY_ALIAS, and TRRN_KEY_PASSWORD in GitHub Secrets, then delete app/signing/trrn-debug.p12."
-            echo "TRRN_KEYSTORE_PATH=signing/trrn-debug.p12" >> "$GITHUB_ENV"
-          else
-            echo "::error::Missing Android signing keystore. Configure TRRN_KEYSTORE_BASE64 (plus password/alias secrets) in GitHub repository secrets."
+          set -euo pipefail
+          MISSING=()
+          [ -z "$TRRN_KEYSTORE_BASE64" ] && MISSING+=("TRRN_KEYSTORE_BASE64")
+          [ -z "$TRRN_KEYSTORE_PASSWORD" ] && MISSING+=("TRRN_KEYSTORE_PASSWORD")
+          [ -z "$TRRN_KEY_ALIAS" ] && MISSING+=("TRRN_KEY_ALIAS")
+          [ -z "$TRRN_KEY_PASSWORD" ] && MISSING+=("TRRN_KEY_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing Android signing secret(s): ${MISSING[*]}. Add them under Settings -> Secrets and variables -> Actions using your original .p12 keystore."
             exit 1
           fi
+          KS_PATH="$RUNNER_TEMP/trrn-signing.p12"
+          echo "$TRRN_KEYSTORE_BASE64" | tr -d ' \n\r' | base64 -d > "$KS_PATH"
+          if [ ! -s "$KS_PATH" ]; then
+            echo "::error::Decoded TRRN_KEYSTORE_BASE64 produced an empty file. Check the secret value."
+            exit 1
+          fi
+          KEYTOOL_OUT="$(keytool -list -storetype PKCS12 -keystore "$KS_PATH" \
+            -storepass "$TRRN_KEYSTORE_PASSWORD" \
+            -alias "$TRRN_KEY_ALIAS")"
+          echo "$KEYTOOL_OUT" | grep -E "Alias|SHA256|SHA-256|Entry" || true
+          echo "TRRN_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "Using verified signing keystore from GitHub Actions Secrets."
       - name: Run Android unit tests
         run: gradle testDebugUnitTest
       - name: Build Release APK

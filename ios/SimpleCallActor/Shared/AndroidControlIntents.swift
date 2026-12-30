@@ -138,7 +138,7 @@ struct SetAndroidDataIntent: SetValueIntent {
 }
 
 @available(iOS 18.0, *)
-struct ToggleAndroidDataSimIntent: AppIntent {
+struct ToggleAndroidDataSimIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Switch Android Data SIM"
     static var description = IntentDescription("Switches Mobile Data between SIM 1 and SIM 2 on your paired Android phone.")
     static var openAppWhenRun: Bool = false
@@ -152,7 +152,7 @@ struct ToggleAndroidDataSimIntent: AppIntent {
 }
 
 @available(iOS 18.0, *)
-struct SelectAndroidDataSim1Intent: AppIntent {
+struct SelectAndroidDataSim1Intent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Use Data SIM 1"
     static var description = IntentDescription("Sets Mobile Data to SIM 1 on your paired Android phone.")
     static var openAppWhenRun: Bool = false
@@ -164,7 +164,7 @@ struct SelectAndroidDataSim1Intent: AppIntent {
 }
 
 @available(iOS 18.0, *)
-struct SelectAndroidDataSim2Intent: AppIntent {
+struct SelectAndroidDataSim2Intent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Use Data SIM 2"
     static var description = IntentDescription("Sets Mobile Data to SIM 2 on your paired Android phone.")
     static var openAppWhenRun: Bool = false

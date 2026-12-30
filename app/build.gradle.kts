@@ -20,23 +20,19 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val sharedKeystorePath = System.getenv("TRRN_KEYSTORE_PATH")
-        ?.takeIf { it.isNotBlank() }
-        ?: "signing/trrn-debug.p12"
-    val sharedKeystoreFile = file(sharedKeystorePath)
-    val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")
-        ?.takeIf { it.isNotBlank() }
-        ?: "android"
-    val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")
-        ?.takeIf { it.isNotBlank() }
-        ?: "androiddebugkey"
-    val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")
-        ?.takeIf { it.isNotBlank() }
-        ?: "android"
+    val sharedKeystorePath = System.getenv("TRRN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val sharedKeystoreFile = sharedKeystorePath?.let { file(it) }?.takeIf { it.exists() }
+    val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasSharedSigning = sharedKeystoreFile != null &&
+        sharedStorePassword != null &&
+        sharedKeyAlias != null &&
+        sharedKeyPassword != null
 
     signingConfigs {
         getByName("debug") {
-            if (sharedKeystoreFile.exists()) {
+            if (hasSharedSigning) {
                 storeFile = sharedKeystoreFile
                 storeType = "PKCS12"
                 storePassword = sharedStorePassword
@@ -47,7 +43,7 @@ android {
             enableV2Signing = true
         }
         create("shared") {
-            if (sharedKeystoreFile.exists()) {
+            if (hasSharedSigning) {
                 storeFile = sharedKeystoreFile
                 storeType = "PKCS12"
                 storePassword = sharedStorePassword
@@ -62,7 +58,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("shared")
+            if (hasSharedSigning) {
+                signingConfig = signingConfigs.getByName("shared")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

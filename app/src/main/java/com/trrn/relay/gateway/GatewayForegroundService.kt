@@ -374,15 +374,21 @@ class GatewayForegroundService : Service() {
             }
         }
         // Detached root backup in case an aggressive OEM suppresses AlarmManager on swipe-away.
-        runCatching {
-            if (RootShell.hasRoot()) {
-                val pkg = applicationContext.packageName
-                val comp = "$pkg/${GatewayForegroundService::class.java.name}"
-                RootShell.exec(
-                    "nohup sh -c 'sleep 1; am start-foreground-service -n $comp >/dev/null 2>&1 || am startservice -n $comp >/dev/null 2>&1' >/dev/null 2>&1 &",
-                    timeoutMs = 2_000L
-                )
+        // Run off the main thread so slow su prompts can never stall task removal.
+        val appPkg = applicationContext.packageName
+        val serviceComp = "$appPkg/${GatewayForegroundService::class.java.name}"
+        Thread({
+            runCatching {
+                if (RootShell.hasRoot()) {
+                    RootShell.exec(
+                        "nohup sh -c 'sleep 1; am start-foreground-service -n $serviceComp >/dev/null 2>&1 || am startservice -n $serviceComp >/dev/null 2>&1' >/dev/null 2>&1 &",
+                        timeoutMs = 2_000L
+                    )
+                }
             }
+        }, "TrrnSwipeRestartBackup").apply {
+            isDaemon = true
+            start()
         }
     }
 

@@ -804,6 +804,9 @@ final class ActorClient: ObservableObject {
                 } else {
                     SharedWidgetStore.enqueueControlCommand(action: action, value: value)
                     self.applySharedControlStateIfNewer()
+                    if self.isBound && !self.isManualUnpair {
+                        self.startDiscovery()
+                    }
                 }
             }
         }
@@ -814,8 +817,13 @@ final class ActorClient: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.applySharedControlStateIfNewer()
-                    self?.consumePendingWidgetControlCommands()
+                    guard let self else { return }
+                    self.applySharedControlStateIfNewer()
+                    if self.connectionState == .connected && self.isSocketAlive {
+                        self.consumePendingWidgetControlCommands()
+                    } else if self.isBound && !self.isManualUnpair {
+                        self.startDiscovery()
+                    }
                 }
             }
             CFNotificationCenterAddObserver(

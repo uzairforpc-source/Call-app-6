@@ -385,6 +385,7 @@ enum SharedWidgetStore {
     static func saveControlState(_ snapshot: WidgetControlSnapshot, reloadWidgets: Bool = true) {
         if let data = try? JSONEncoder().encode(snapshot) {
             defaults.set(data, forKey: controlSnapshotKey)
+            defaults.synchronize()
         }
         #if canImport(WidgetKit)
         if reloadWidgets {
@@ -427,6 +428,7 @@ enum SharedWidgetStore {
         queue.append(SharedControlCommand(id: UUID().uuidString, action: action, value: value, createdAtMs: nowMs))
         if let data = try? JSONEncoder().encode(queue) {
             defaults.set(data, forKey: pendingCommandKey)
+            defaults.synchronize()
         }
         var optimistic = loadControlState()
         optimistic.applyOptimistic(action: action, value: value)
