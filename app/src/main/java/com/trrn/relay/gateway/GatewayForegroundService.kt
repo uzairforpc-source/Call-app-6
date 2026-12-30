@@ -155,14 +155,9 @@ class GatewayForegroundService : Service() {
     private var callLogObserver: ContentObserver? = null
     private var smsSyncJob: Job? = null
     private var callLogSyncJob: Job? = null
-    private var incomingAckJob: Job? = null
-    @Volatile private var pendingIncomingAckId: String? = null
-    @Volatile private var incomingAckReceived: Boolean = false
-    @Volatile private var fallbackRingtone: Ringtone? = null
-    private var ussdTimeoutJob: Job? = null
+    private lateinit var notificationHelper: GatewayNotificationHelper
+    private lateinit var ussdHelper: GatewayUssdHelper
     private var discoveryBeaconJob: Job? = null
-    @Volatile private var activeUssdRequestId: String? = null
-    private val cancelledUssdRequestIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastCallEndedAtMs: Long = 0L
     @Volatile private var lastDialRequestedMs: Long = 0L
     private val connectedAntiSleepActive = AtomicBoolean(false)
@@ -221,12 +216,7 @@ class GatewayForegroundService : Service() {
         signalingCiphers.remove(ws)
     }
 
-    private fun recordCancelledUssd(id: String) {
-        if (cancelledUssdRequestIds.size > 128) {
-            cancelledUssdRequestIds.clear()
-        }
-        cancelledUssdRequestIds.add(id)
-    }
+    private fun recordCancelledUssd(id: String) = ussdHelper.recordCancelled(id)
 
     private fun isCallStateLive(state: CallState): Boolean =
         state == CallState.DIALING || state == CallState.RINGING || state == CallState.ACTIVE
@@ -263,6 +253,24 @@ class GatewayForegroundService : Service() {
             onLog = { msg -> appendLog(msg) }
         )
         apkUpdateManager = ApkUpdateManager(this)
+        notificationHelper = GatewayNotificationHelper(
+            context = this,
+            scope = serviceScope,
+            onLog = { msg -> appendLog(msg) }
+        )
+        ussdHelper = GatewayUssdHelper(
+            context = this,
+            scope = serviceScope,
+            onStateChanged = { simSlot, activeCode, activeMessage ->
+                _state.value = _state.value.copy(
+                    activeSimSlot = simSlot ?: _state.value.activeSimSlot,
+                    activeUssdCode = activeCode,
+                    activeUssdMessage = activeMessage
+                )
+            },
+            onBroadcast = { env -> broadcastSignaling(env) },
+            onLog = { msg -> appendLog(msg) }
+        )
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
         audioBridge.onConcealFrame = { udpCipher?.concealFrame() }
@@ -280,39 +288,7 @@ class GatewayForegroundService : Service() {
             }
         }
         InteractiveUssdBridge.onLog = { msg -> appendLog(msg) }
-        InteractiveUssdBridge.onEvent = { evt ->
-            if (cancelledUssdRequestIds.contains(evt.requestId)) {
-                InteractiveUssdBridge.cancelSession()
-            } else {
-                if (evt.state == "menu") {
-                    resetUssdTimeout(evt.requestId, evt.code, evt.simSlot, 60_000L)
-                    _state.value = _state.value.copy(
-                        activeUssdCode = evt.code,
-                        activeUssdMessage = evt.message
-                    )
-                } else {
-                    ussdTimeoutJob?.cancel()
-                    ussdTimeoutJob = null
-                    if (activeUssdRequestId == evt.requestId) {
-                        activeUssdRequestId = null
-                    }
-                    _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                }
-                appendLog("USSD ${evt.code} [${evt.state}]")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = evt.state,
-                        ussdCode = evt.code,
-                        simSlot = evt.simSlot,
-                        requestId = evt.requestId,
-                        message = evt.message,
-                        canReply = evt.canReply,
-                        canCancel = evt.canCancel
-                    )
-                )
-            }
-        }
+        InteractiveUssdBridge.onEvent = { evt -> ussdHelper.onInteractiveEvent(evt) }
         TelecomStateRegistry.onEarlyCallAudioGuard = {
             if (hasCallClientConnected() && !androidLocalCallOnly) {
                 val isIncoming = TelecomStateRegistry.callDirection.value == "in"
@@ -604,18 +580,7 @@ class GatewayForegroundService : Service() {
         appendLog("Call ended from Actual phone.")
     }
 
-    fun dismissActiveUssd() {
-        val reqId = activeUssdRequestId
-        if (!reqId.isNullOrBlank()) {
-            recordCancelledUssd(reqId)
-        }
-        ussdTimeoutJob?.cancel()
-        ussdTimeoutJob = null
-        activeUssdRequestId = null
-        InteractiveUssdBridge.cancelSession()
-        _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-        appendLog("USSD closed on Actual phone.")
-    }
+    fun dismissActiveUssd() = ussdHelper.dismissActive()
 
     fun resetPairingAndPasscode() {
         smartNetworkManager?.stop()
@@ -1795,184 +1760,11 @@ class GatewayForegroundService : Service() {
         }
     }
 
-    private fun resetUssdTimeout(reqId: String, code: String, simSlot: Int, timeoutMs: Long = 60_000L) {
-        ussdTimeoutJob?.cancel()
-        ussdTimeoutJob = serviceScope.launch {
-            delay(timeoutMs)
-            if (activeUssdRequestId == reqId && !cancelledUssdRequestIds.contains(reqId)) {
-                activeUssdRequestId = null
-                InteractiveUssdBridge.cancelSession()
-                _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                appendLog("USSD $code timed out after ${timeoutMs / 1000}s.")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = "error",
-                        ussdCode = code,
-                        simSlot = simSlot,
-                        requestId = reqId,
-                        message = "No response from carrier after ${timeoutMs / 1000} seconds.",
-                        canReply = false,
-                        canCancel = false
-                    )
-                )
-            }
-        }
-    }
+    private fun resetUssdTimeout(reqId: String, code: String, simSlot: Int, timeoutMs: Long = 60_000L) =
+        ussdHelper.resetTimeout(reqId, code, simSlot, timeoutMs)
 
-    @SuppressLint("MissingPermission")
-    private fun executeUssdRequest(rawCode: String, requestedSlot: Int, requestId: String?) {
-        val code = EmergencyGuard.sanitize(rawCode)
-        val simSlot = requestedSlot.coerceIn(0, 1)
-        val reqId = requestId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-        InteractiveUssdBridge.cancelSession()
-        activeUssdRequestId = reqId
-        val runningMsg = "Running $code on SIM ${simSlot + 1}..."
-        _state.value = _state.value.copy(
-            activeSimSlot = simSlot,
-            activeUssdCode = code,
-            activeUssdMessage = runningMsg
-        )
-        appendLog("Running USSD $code on SIM ${simSlot + 1}...")
-        broadcastSignaling(
-            SignalingEnvelope(
-                type = "USSD_STATE",
-                state = "running",
-                ussdCode = code,
-                simSlot = simSlot,
-                requestId = reqId,
-                message = runningMsg,
-                canReply = false,
-                canCancel = true
-            )
-        )
-
-        resetUssdTimeout(reqId, code, simSlot, 35_000L)
-
-        val baseTm = getSystemService(TelephonyManager::class.java)
-        val sm = getSystemService(SubscriptionManager::class.java)
-        val sub = sm?.activeSubscriptionInfoList.orEmpty().firstOrNull { it.simSlotIndex == simSlot }
-        val tm = if (sub != null) baseTm?.createForSubscriptionId(sub.subscriptionId) else baseTm
-
-        if (tm == null) {
-            ussdTimeoutJob?.cancel()
-            activeUssdRequestId = null
-            _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-            broadcastSignaling(
-                SignalingEnvelope(
-                    type = "USSD_STATE",
-                    state = "error",
-                    ussdCode = code,
-                    simSlot = simSlot,
-                    requestId = reqId,
-                    message = "Mobile network unavailable for USSD.",
-                    canReply = false,
-                    canCancel = false
-                )
-            )
-            return
-        }
-
-        val callback = object : TelephonyManager.UssdResponseCallback() {
-            override fun onReceiveUssdResponse(telephonyManager: TelephonyManager, request: String, response: CharSequence) {
-                ussdTimeoutJob?.cancel()
-                if (activeUssdRequestId == reqId) {
-                    activeUssdRequestId = null
-                    _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                }
-                if (cancelledUssdRequestIds.contains(reqId)) {
-                    appendLog("Ignored late USSD $code response (already closed).")
-                    return
-                }
-                val text = response.toString()
-                appendLog("USSD $code response received.")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = "response",
-                        ussdCode = code,
-                        simSlot = simSlot,
-                        requestId = reqId,
-                        message = text,
-                        canReply = false,
-                        canCancel = false
-                    )
-                )
-            }
-
-            override fun onReceiveUssdResponseFailed(telephonyManager: TelephonyManager, request: String, failureCode: Int) {
-                if (cancelledUssdRequestIds.contains(reqId)) {
-                    ussdTimeoutJob?.cancel()
-                    if (activeUssdRequestId == reqId) {
-                        activeUssdRequestId = null
-                        _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                    }
-                    appendLog("Ignored late USSD $code error (already closed).")
-                    return
-                }
-                // Interactive menu USSD codes (like *786#) cause Android's single-shot API to fail with USSD_RETURN_FAILURE.
-                // Seamlessly fall back to the interactive USSD session bridge so menus & replies work end-to-end.
-                if (failureCode != TelephonyManager.USSD_ERROR_SERVICE_UNAVAIL) {
-                    appendLog("USSD $code requires interactive session (code $failureCode) — launching menu bridge...")
-                    broadcastSignaling(
-                        SignalingEnvelope(
-                            type = "USSD_STATE",
-                            state = "running",
-                            ussdCode = code,
-                            simSlot = simSlot,
-                            requestId = reqId,
-                            message = "Opening interactive carrier menu for $code...",
-                            canReply = false,
-                            canCancel = true
-                        )
-                    )
-                    resetUssdTimeout(reqId, code, simSlot, 60_000L)
-                    InteractiveUssdBridge.startSession(
-                        context = this@GatewayForegroundService,
-                        scope = serviceScope,
-                        code = code,
-                        simSlot = simSlot,
-                        requestId = reqId
-                    )
-                    return
-                }
-
-                ussdTimeoutJob?.cancel()
-                if (activeUssdRequestId == reqId) {
-                    activeUssdRequestId = null
-                    _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                }
-                val errText = "Carrier USSD service unavailable."
-                appendLog("USSD $code failed: $errText")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = "error",
-                        ussdCode = code,
-                        simSlot = simSlot,
-                        requestId = reqId,
-                        message = errText,
-                        canReply = false,
-                        canCancel = false
-                    )
-                )
-            }
-        }
-
-        runCatching {
-            tm.sendUssdRequest(code, callback, Handler(Looper.getMainLooper()))
-        }.onFailure { err ->
-            appendLog("sendUssdRequest threw (${err.message}) — trying interactive menu bridge for $code...")
-            resetUssdTimeout(reqId, code, simSlot, 60_000L)
-            InteractiveUssdBridge.startSession(
-                context = this@GatewayForegroundService,
-                scope = serviceScope,
-                code = code,
-                simSlot = simSlot,
-                requestId = reqId
-            )
-        }
-    }
+    private fun executeUssdRequest(rawCode: String, requestedSlot: Int, requestId: String?) =
+        ussdHelper.executeRequest(rawCode, requestedSlot, requestId)
 
     @SuppressLint("MissingPermission")
     private fun placeCellularCall(rawNumber: String, requestedSlot: Int, requestId: String?) {
@@ -2040,29 +1832,12 @@ class GatewayForegroundService : Service() {
     }
 
     private fun buildHostStatusEnvelope(): SignalingEnvelope {
-        val s = _state.value
         val (vName, vCode) = apkUpdateManager.getCurrentAppVersion()
-        return SignalingEnvelope(
-            type = "HOST_STATUS",
-            deviceId = s.deviceId,
-            deviceName = Build.MODEL ?: "Actual Phone",
+        return GatewayEnvelopeBuilder.buildHostStatusEnvelope(
+            state = _state.value,
             appVersionName = vName,
             appVersionCode = vCode,
-            simReady = s.simReady,
-            simCarrier = s.simCarrier,
-            simSlots = s.simSlots,
-            activeSimSlot = s.activeSimSlot,
-            rootGranted = s.rootGranted,
-            captureAudioOutput = s.captureAudioOutput,
-            modifyAudioRouting = s.modifyAudioRouting,
-            audioHalStatus = s.audioHalStatus,
-            audioDiagnostic = s.audioDiagnostic,
-            localIp = s.localIp,
-            knownAddresses = resolveAllLocalIpv4Addresses(),
-            connectedTerminals = s.connectedTerminals,
-            state = s.callState.name,
-            activeNumber = s.activeNumber,
-            voiceBoostPercent = s.voiceBoostPercent
+            knownAddresses = resolveAllLocalIpv4Addresses()
         )
     }
 
@@ -2071,27 +1846,11 @@ class GatewayForegroundService : Service() {
         broadcastSignaling(buildHostStatusEnvelope())
     }
 
-    private fun isCellularInterface(rawName: String?): Boolean {
-        val name = rawName?.lowercase().orEmpty()
-        return name.startsWith("rmnet") ||
-            name.startsWith("ccmni") ||
-            name.startsWith("pdp") ||
-            name.startsWith("v4-rmnet") ||
-            name.startsWith("seth_w") ||
-            name.startsWith("clat") ||
-            name.startsWith("dummy")
-    }
+    private fun isCellularInterface(rawName: String?): Boolean =
+        GatewayEnvelopeBuilder.isCellularInterface(rawName)
 
-    private fun interfacePriority(rawName: String?, ip: String): Int {
-        val name = rawName?.lowercase().orEmpty()
-        return when {
-            name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 0
-            name.startsWith("wlan") && name != "wlan0" -> 1
-            ip.startsWith("192.168.43.") || ip.startsWith("192.168.49.") || ip.startsWith("192.168.137.") || ip.startsWith("192.168.225.") -> 2
-            name.startsWith("rndis") || name.startsWith("tether") -> 3
-            else -> 4
-        }
-    }
+    private fun interfacePriority(rawName: String?, ip: String): Int =
+        GatewayEnvelopeBuilder.interfacePriority(rawName, ip)
 
     private fun resolveAllLocalIpv4Addresses(): List<String> {
         return runCatching {
@@ -2149,104 +1908,23 @@ class GatewayForegroundService : Service() {
         _state.value = _state.value.copy(diagnosticsLog = updated)
     }
 
-    private fun startIncomingAckWatchdog(requestId: String, number: String) {
-        cancelIncomingAckAndFallbackRing()
-        pendingIncomingAckId = requestId
-        incomingAckReceived = false
-        incomingAckJob = serviceScope.launch {
-            delay(2200L)
-            if (!incomingAckReceived &&
-                TelecomStateRegistry.callState.value == CallState.RINGING &&
-                (requestId.isEmpty() || TelecomStateRegistry.activeRequestId.value == requestId)
-            ) {
-                appendLog("No response from Actor phone within 2s — ringing normally on this phone.")
-                triggerLocalFallbackRing(number)
-            }
-        }
-    }
+    private fun startIncomingAckWatchdog(requestId: String, number: String) =
+        notificationHelper.startIncomingAckWatchdog(requestId, number)
 
-    private fun handleIncomingAck(requestId: String?) {
-        val matches = pendingIncomingAckId.isNullOrEmpty() || requestId.isNullOrEmpty() || requestId == pendingIncomingAckId
-        if (matches) {
-            incomingAckReceived = true
-            cancelIncomingAckAndFallbackRing()
-            appendLog("Actor phone acknowledged incoming call.")
-        }
-    }
+    private fun handleIncomingAck(requestId: String?) =
+        notificationHelper.handleIncomingAck(requestId)
 
-    private fun triggerLocalFallbackRing(number: String) {
-        runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            val display = number.ifBlank { "Incoming Call" }
-            val openIntent = Intent(this, NormalCallActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            val pi = PendingIntent.getActivity(
-                this,
-                0,
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = NotificationCompat.Builder(this, FALLBACK_CHANNEL_ID)
-                .setContentTitle("Incoming Call (Actor Unreachable)")
-                .setContentText(display)
-                .setSmallIcon(android.R.drawable.sym_call_incoming)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setContentIntent(pi)
-                .setAutoCancel(true)
-                .build()
-            nm?.notify(FALLBACK_NOTIFICATION_ID, notif)
-        }
-        runCatching {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            val ringtone = RingtoneManager.getRingtone(this, uri)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                ringtone?.isLooping = true
-            }
-            fallbackRingtone = ringtone
-            ringtone?.play()
-        }
-    }
+    private fun triggerLocalFallbackRing(number: String) =
+        notificationHelper.triggerLocalFallbackRing(number)
 
-    private fun cancelIncomingAckAndFallbackRing() {
-        incomingAckJob?.cancel()
-        incomingAckJob = null
-        pendingIncomingAckId = null
-        runCatching { fallbackRingtone?.stop() }
-        fallbackRingtone = null
-        runCatching {
-            getSystemService(NotificationManager::class.java)?.cancel(FALLBACK_NOTIFICATION_ID)
-        }
-    }
+    private fun cancelIncomingAckAndFallbackRing() =
+        notificationHelper.cancelIncomingAckAndFallbackRing()
 
-    private fun createNotificationChannel() {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.gateway_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        )
-        nm.createNotificationChannel(channel)
+    private fun createNotificationChannel() =
+        notificationHelper.createNotificationChannels()
 
-        val fallbackChannel = NotificationChannel(
-            FALLBACK_CHANNEL_ID,
-            "Incoming Call Safety Fallback",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Rings this phone normally if your Actor iPhone does not acknowledge an incoming call within 2 seconds."
-        }
-        nm.createNotificationChannel(fallbackChannel)
-    }
-
-    private fun buildNotification(text: String): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Simple Call — Actual Phone")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setOngoing(true)
-            .build()
-    }
+    private fun buildNotification(text: String): Notification =
+        notificationHelper.buildServiceNotification(text)
 
     override fun onDestroy() {
         runCatching { volumeKeyReceiver?.let { unregisterReceiver(it) } }
@@ -2258,8 +1936,7 @@ class GatewayForegroundService : Service() {
         runCatching { callRecorder.stop() }
         setAndroidMicMutedForConnection(false)
         androidLocalCallOnly = false
-        ussdTimeoutJob?.cancel()
-        InteractiveUssdBridge.cancelSession()
+        ussdHelper.shutdown()
         InteractiveUssdBridge.onEvent = null
         InteractiveUssdBridge.onLog = null
         discoveryBeaconJob?.cancel()
@@ -2637,7 +2314,7 @@ class GatewayForegroundService : Service() {
                 "USSD_REPLY" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     val replyText = env.message.orEmpty().trim()
-                    val reqId = env.requestId ?: activeUssdRequestId
+                    val reqId = env.requestId ?: ussdHelper.activeRequestId
                     val code = env.ussdCode ?: _state.value.activeUssdCode.orEmpty()
                     val slot = env.simSlot ?: _state.value.activeSimSlot
                     if (replyText.isEmpty() || reqId.isNullOrBlank()) return
@@ -2659,9 +2336,7 @@ class GatewayForegroundService : Service() {
                             )
                             appendLog("USSD reply sent for $code.")
                         } else {
-                            ussdTimeoutJob?.cancel()
-                            activeUssdRequestId = null
-                            _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
+                            ussdHelper.clearActive(clearState = true)
                             broadcastSignaling(
                                 SignalingEnvelope(
                                     type = "USSD_STATE",
@@ -2679,18 +2354,7 @@ class GatewayForegroundService : Service() {
                 }
                 "USSD_CANCEL" -> {
                     if (!authenticatedClients.containsKey(conn)) return
-                    val cancelId = env.requestId
-                    if (!cancelId.isNullOrBlank()) {
-                        recordCancelledUssd(cancelId)
-                    }
-                    if (cancelId.isNullOrBlank() || cancelId == activeUssdRequestId) {
-                        ussdTimeoutJob?.cancel()
-                        ussdTimeoutJob = null
-                        activeUssdRequestId = null
-                        InteractiveUssdBridge.cancelSession()
-                        _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                    }
-                    appendLog("USSD session cancelled from Actor phone.")
+                    ussdHelper.cancelFromRemote(env.requestId)
                 }
                 "INCOMING_ACK" -> {
                     if (!authenticatedClients.containsKey(conn)) return
@@ -3614,37 +3278,16 @@ class GatewayForegroundService : Service() {
         val mgr = smartNetworkManager
         val (hsSsid, hsPass) = mgr?.getEffectiveHotspotCredentials()
             ?: (prefs.getHotspotSsid() to prefs.getHotspotPassword())
-        return SignalingEnvelope(
-            type = "DEVICE_STATE",
+        return GatewayEnvelopeBuilder.buildDeviceStateEnvelope(
             deviceId = _state.value.deviceId,
+            snap = snap,
             requestId = requestId,
             success = success,
-            message = snap.message,
-            mobileDataEnabled = snap.mobileDataEnabled,
-            dataSimSlot = snap.dataSimSlot,
-            hotspotEnabled = snap.hotspotEnabled,
             hotspotSsid = hsSsid,
             hotspotPassword = hsPass,
             hotspotBand = mgr?.getActiveHotspotBand(),
-            wifiEnabled = snap.wifiEnabled,
             wifiSsid = mgr?.readCurrentWifiSsid(),
-            internetSource = mgr?.getInternetSource(),
-            bluetoothEnabled = snap.bluetoothEnabled,
-            airplaneModeEnabled = snap.airplaneModeEnabled,
-            flashlightEnabled = snap.flashlightEnabled,
-            ringerMode = snap.ringerMode,
-            batteryPercent = snap.batteryPercent,
-            batteryCharging = snap.batteryCharging,
-            screenOn = snap.screenOn,
-            ringVolume = snap.ringVolume,
-            ringMaxVolume = snap.ringMaxVolume,
-            mediaVolume = snap.mediaVolume,
-            mediaMaxVolume = snap.mediaMaxVolume,
-            alarmVolume = snap.alarmVolume,
-            alarmMaxVolume = snap.alarmMaxVolume,
-            callVolume = snap.callVolume,
-            callMaxVolume = snap.callMaxVolume,
-            timestamp = System.currentTimeMillis()
+            internetSource = mgr?.getInternetSource()
         )
     }
 
@@ -3660,9 +3303,6 @@ class GatewayForegroundService : Service() {
 
     companion object {
         const val ACTION_USER_STOP = "com.trrn.relay.ACTION_USER_STOP"
-        private const val CHANNEL_ID = "trrn_gateway_channel"
-        private const val FALLBACK_CHANNEL_ID = "trrn_fallback_calls"
-        private const val NOTIFICATION_ID = 47800
-        private const val FALLBACK_NOTIFICATION_ID = 47801
+        private const val NOTIFICATION_ID = GatewayNotificationHelper.NOTIFICATION_ID
     }
 }
