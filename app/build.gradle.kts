@@ -20,11 +20,30 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val sharedKeystorePath = System.getenv("TRRN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-    val sharedKeystoreFile = sharedKeystorePath?.let { file(it) }?.takeIf { it.exists() }
-    val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
-    val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")?.takeIf { it.isNotBlank() }
-    val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val signingProps = java.util.Properties().apply {
+        val propsFile = file("signing/signing.properties")
+        if (propsFile.exists()) {
+            propsFile.inputStream().use { load(it) }
+        }
+    }
+    val sharedKeystoreFile = System.getenv("TRRN_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { file(it) }
+        ?.takeIf { it.exists() }
+        ?: signingProps.getProperty("storeFile")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { file("signing/$it") }
+            ?.takeIf { it.exists() }
+        ?: file("signing/trrn-debug.p12").takeIf { it.exists() }
+    val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")
+        ?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
     val hasSharedSigning = sharedKeystoreFile != null &&
         sharedStorePassword != null &&
         sharedKeyAlias != null &&

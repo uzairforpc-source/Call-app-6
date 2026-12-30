@@ -87,7 +87,7 @@ private func dispatchWidgetControlAction(action: String, value: String?) {
     #endif
 }
 
-@available(iOS 16.0, *)
+@available(iOS 17.0, *)
 struct ToggleAndroidControlIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Toggle Android Control"
     static var description = IntentDescription("Quickly toggles Mobile Data, Hotspot, Wi-Fi, Bluetooth, Flashlight, Ringer, Airplane Mode, or Screen on your paired Android phone.")

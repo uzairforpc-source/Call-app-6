@@ -16,14 +16,9 @@ This document tracks the phased, behavior-preserving split of Simple Call's larg
 
 ---
 
-## Signing Keystore Prerequisite
+## Signing Keystore
 
-`app/signing/trrn-debug.p12` has been removed from the repository. Before pushing Android builds to GitHub Actions, ensure these four secrets are set in **Settings → Secrets and variables → Actions** using the **original** `.p12` keystore (so in-place APK updates keep existing pairings intact):
-
-- `TRRN_KEYSTORE_BASE64` — Base64 of the original `.p12`
-- `TRRN_KEYSTORE_PASSWORD` — Keystore password
-- `TRRN_KEY_ALIAS` — Key alias inside the keystore
-- `TRRN_KEY_PASSWORD` — Private key password
+`app/signing/trrn-debug.p12` and `app/signing/signing.properties` are bundled in this private repository so Android APK builds sign immediately with zero GitHub Secret setup. If all four GitHub Secrets (`TRRN_KEYSTORE_BASE64`, `TRRN_KEYSTORE_PASSWORD`, `TRRN_KEY_ALIAS`, `TRRN_KEY_PASSWORD`) are configured, CI uses them as an override.
 
 ---
 
@@ -70,5 +65,5 @@ Extracted 3 focused helper modules from `app/src/main/java/com/trrn/relay/gatewa
 
 - `app/src/main/java/com/trrn/relay/protocol/SignalingCipher.kt` & `ios/SimpleCallActor/SimpleCallActor/SignalingCipher.swift` — `SIG_ENC v1` ECDH P-256 + directional AES-256-GCM.
 - `app/src/main/java/com/trrn/relay/gateway/GatewayRestartReceiver.kt` & `GatewayWatchdogJobService.kt` — swipe-away survival and persisted 15-minute watchdog.
-- `ios/SimpleCallActor/SimpleCallActor/WhatsAppEmojiText.swift` + compressed `whatsapp_emoji_sheet.webp` (2.4 MB, down from 6.7 MB PNG).
+- `ios/SimpleCallActor/SimpleCallActor/WhatsAppEmojiText.swift` + compressed `whatsapp_emoji_sheet.webp` (4092x3696 exact WhatsApp-for-Android 64x64 HD WebP sprite sheet, ~4.47 MB) and `whatsapp_emoji_catalog.json`.
 - `app/proguard-rules.pro` — ProGuard keep rules for release builds.

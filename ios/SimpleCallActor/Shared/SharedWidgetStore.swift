@@ -391,7 +391,7 @@ enum SharedWidgetStore {
         if reloadWidgets {
             WidgetCenter.shared.reloadTimelines(ofKind: "AndroidAllControlsWidget")
             WidgetCenter.shared.reloadTimelines(ofKind: "AndroidSingleControlWidget")
-            #if compiler(>=6.0)
+            #if compiler(>=6.0) && !APP_EXTENSION
             if #available(iOS 18.0, *) {
                 let controlKinds = [
                     "AndroidMobileDataControlWidget",
@@ -453,6 +453,7 @@ enum SharedWidgetStore {
         let items = loadPendingCommands()
         if !items.isEmpty {
             defaults.removeObject(forKey: pendingCommandKey)
+            defaults.synchronize()
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         return items.filter { nowMs - $0.createdAtMs < pendingCommandTtlMs }
@@ -460,12 +461,14 @@ enum SharedWidgetStore {
 
     static func setPendingOpenWifiPicker() {
         defaults.set(true, forKey: pendingOpenWifiPickerKey)
+        defaults.synchronize()
     }
 
     static func consumePendingOpenWifiPicker() -> Bool {
         let pending = defaults.bool(forKey: pendingOpenWifiPickerKey)
         if pending {
             defaults.removeObject(forKey: pendingOpenWifiPickerKey)
+            defaults.synchronize()
         }
         return pending
     }

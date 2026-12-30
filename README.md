@@ -22,12 +22,7 @@ Simple Call bridges a rooted dual-SIM Android phone (holding the SIM cards) with
 
 - **Encrypted Signaling (`SIG_ENC v1`)**: Every WebSocket message after `HELLO` — including `AUTH`, calls, SMS/OTPs, contacts, call logs, Wi-Fi passwords, session tokens, and audio keys — is encrypted per session with ephemeral ECDH P-256 key agreement and directional AES-256-GCM (`g2t` / `t2g`) plus strict monotonic sequence replay checks.
 - **Directional UDP Audio Keys**: Both Android and iOS derive separate AES-256-GCM keys per direction with a 64-packet sliding replay window. **Update and install Android and iOS together** so signaling and audio encryption match.
-- **Android Release Signing via GitHub Secrets**: Add these four secrets in your GitHub repository (**Settings → Secrets and variables → Actions**):
-  - `TRRN_KEYSTORE_BASE64` — Base64-encoded `.p12` keystore (`base64 -w0 app/signing/trrn-debug.p12`)
-  - `TRRN_KEYSTORE_PASSWORD` — Keystore password
-  - `TRRN_KEY_ALIAS` — Key alias inside the keystore
-  - `TRRN_KEY_PASSWORD` — Private key password
-  Once those secrets are saved and verified on a green build, delete `app/signing/trrn-debug.p12` from the repository.
+- **Android Release Signing**: Instant APK builds work automatically using the bundled private-repo keystore (`app/signing/trrn-debug.p12` + `app/signing/signing.properties`). Optionally, you can override it by setting `TRRN_KEYSTORE_BASE64`, `TRRN_KEYSTORE_PASSWORD`, `TRRN_KEY_ALIAS`, and `TRRN_KEY_PASSWORD` in GitHub **Settings → Secrets and variables → Actions**.
 
 ---
 
