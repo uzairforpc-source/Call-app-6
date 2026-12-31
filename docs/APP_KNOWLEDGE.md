@@ -1,6 +1,6 @@
 # Simple Call — Full Application Knowledge & Engineering Guardrails
 
-This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.6` / Build `37`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
+This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.7` / Build `38`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
 
 ---
 
@@ -86,7 +86,10 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
      - `ios/SimpleCallActor/SimpleCallActor/SettingsScreenView.swift` (displayed version strings)
 5. **Gradle Kotlin DSL `java` Package Shadowing (`app/build.gradle.kts`)**:
    - Inside `android { ... }` in `.gradle.kts`, Gradle's `java` extension accessor (`JavaPluginExtension`) shadows the `java` package, so `java.util.Base64` fails with `Unresolved reference: util`. Always put `import java.util.Base64` at the top of `app/build.gradle.kts` (before `plugins { }`) and reference `Base64` directly.
-6. **No Web Preview**:
+6. **SwiftUI `Form` Expression Splitting & `URL.setResourceValues` Mutability**:
+   - Keep `IosSettingsView.body`'s `Form` sections extracted into separate `@ViewBuilder private var ...Section: some View` properties (`SettingsScreenView.swift`) so Swift 5.9 / Xcode 16.4 never hits `unable to type-check this expression in reasonable time`. Keep `Preview Ringtone` and `Import Audio...` as separate `.buttonStyle(.borderless)` buttons.
+   - `URL.setResourceValues(_:)` is mutating — always bind the receiver with `var` (e.g., `if var destUrl = cacheUrl`), never `let`.
+7. **No Web Preview**:
    - The root Vite/React files are a minimal host shell only; do not add web preview UI.
 
 ---
@@ -100,6 +103,9 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
 
 ## 6. Version History
 
+- **`v3.0.7` (Build `38`)** — Fixed Xcode 16.4 Release build errors (`iphoneos18.5`):
+  - Fixed `AndroidEmojiPicker.swift:267` (`cannot use mutating member on immutable value: 'destUrl' is a 'let' constant`) by changing `if let destUrl = cacheUrl` to `if var destUrl = cacheUrl`.
+  - Fixed `SettingsScreenView.swift:41` (`the compiler is unable to type-check this expression in reasonable time`) by factoring all 10 `Form` sections in `IosSettingsView` into `@ViewBuilder private var ...Section: some View` properties while preserving all modifiers, alerts, sheets, file importers, and separate `.borderless` `Preview Ringtone` / `Import Audio...` buttons.
 - **`v3.0.6` (Build `37`)** — Fixed Android Gradle Kotlin DSL build failure:
   - Fixed `app/build.gradle.kts` `Unresolved reference: util` (`java.util.Base64` shadowed by Gradle's `java` extension inside `android { ... }`) by adding top-level `import java.util.Base64` before `plugins { }` and calling `Base64.getDecoder().decode(cleanB64)`.
 - **`v3.0.5` (Build `36`)** — iOS background/lock-screen reliability & ringtone preview fix:

@@ -258,7 +258,7 @@ final class NotoEmojiStore: ObservableObject {
         }
 
         // Uncompress once into Caches so subsequent app launches skip WebP decode.
-        if let destUrl = cacheUrl {
+        if var destUrl = cacheUrl {
             let ui = UIImage(cgImage: cg)
             if let pngData = ui.pngData() {
                 try? pngData.write(to: destUrl, options: .atomic)
