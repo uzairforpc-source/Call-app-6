@@ -451,7 +451,7 @@ struct IosSettingsView: View {
                 get: { client.dataLiveActivityEnabled },
                 set: { next in
                     CallHaptics.controlTap()
-                    client.setDataLiveActivityEnabled(next)
+                    client.setDataLiveActivity(enabled: next)
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -775,7 +775,7 @@ struct IosSettingsView: View {
                 HStack {
                     Label("App Info & Diagnostics", systemImage: "info.circle.fill")
                     Spacer()
-                    Text("v3.0.7")
+                    Text("v3.0.8")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Image(systemName: "chevron.right")
@@ -1042,7 +1042,7 @@ private struct AppInfoSheet: View {
         NavigationStack {
             List {
                 Section("About Phone") {
-                    LabeledContent("Version", value: "3.0.7")
+                    LabeledContent("Version", value: "3.0.8")
                     if !client.peerAppVersionName.isEmpty {
                         LabeledContent("Android App", value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))")
                     }

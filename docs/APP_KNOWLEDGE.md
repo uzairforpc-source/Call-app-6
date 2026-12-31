@@ -1,6 +1,6 @@
 # Simple Call — Full Application Knowledge & Engineering Guardrails
 
-This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.7` / Build `38`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
+This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.8` / Build `39`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
 
 ---
 
@@ -89,6 +89,7 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
 6. **SwiftUI `Form` Expression Splitting & `URL.setResourceValues` Mutability**:
    - Keep `IosSettingsView.body`'s `Form` sections extracted into separate `@ViewBuilder private var ...Section: some View` properties (`SettingsScreenView.swift`) so Swift 5.9 / Xcode 16.4 never hits `unable to type-check this expression in reasonable time`. Keep `Preview Ringtone` and `Import Audio...` as separate `.buttonStyle(.borderless)` buttons.
    - `URL.setResourceValues(_:)` is mutating — always bind the receiver with `var` (e.g., `if var destUrl = cacheUrl`), never `let`.
+   - Because Swift reports missing methods on `@ObservedObject` views as misleading `Binding<Subject>` dynamic-member errors, always cross-check `client.*` calls against `ActorClient*.swift` declarations before pushing (e.g., Live Activity toggle is `client.setDataLiveActivity(enabled:)`, not `setDataLiveActivityEnabled(_:)`).
 7. **No Web Preview**:
    - The root Vite/React files are a minimal host shell only; do not add web preview UI.
 
@@ -103,6 +104,9 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
 
 ## 6. Version History
 
+- **`v3.0.8` (Build `39`)** — Fixed final Xcode 16.4 Release build error (`iphoneos18.5`):
+  - Fixed `SettingsScreenView.swift:454` (`cannot call value of non-function type 'Binding<Subject>'` / `has no dynamic member 'setDataLiveActivityEnabled'`) by calling the actual method `client.setDataLiveActivity(enabled: next)` declared in `ActorClient.swift:1115`.
+  - Audited all `client.*` references, property visibilities, and multi-line argument labels across all 29 Swift files (zero remaining mismatches).
 - **`v3.0.7` (Build `38`)** — Fixed Xcode 16.4 Release build errors (`iphoneos18.5`):
   - Fixed `AndroidEmojiPicker.swift:267` (`cannot use mutating member on immutable value: 'destUrl' is a 'let' constant`) by changing `if let destUrl = cacheUrl` to `if var destUrl = cacheUrl`.
   - Fixed `SettingsScreenView.swift:41` (`the compiler is unable to type-check this expression in reasonable time`) by factoring all 10 `Form` sections in `IosSettingsView` into `@ViewBuilder private var ...Section: some View` properties while preserving all modifiers, alerts, sheets, file importers, and separate `.borderless` `Preview Ringtone` / `Import Audio...` buttons.
