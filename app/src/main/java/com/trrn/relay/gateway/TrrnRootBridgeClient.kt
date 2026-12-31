@@ -31,7 +31,7 @@ object TrrnRootBridgeClient {
         return (res.ok && res.output.contains("OK:")) to res.output.trim()
     }
 
-    fun setHotspot(context: Context, enabled: Boolean, band: String = "auto"): Boolean {
+    fun setHotspot(context: Context, enabled: Boolean, band: String = "2.4"): Boolean {
         if (!RootShell.hasRoot()) return false
         val res = RootShell.exec(
             buildLaunchCommand(context, "setHotspot", if (enabled) "1" else "0", band),

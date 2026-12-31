@@ -299,7 +299,7 @@ object DeviceControlHelper {
                 val zenAfter = runCatching { Settings.Global.getInt(appCtx.contentResolver, "zen_mode", 0) }.getOrDefault(0)
                 val actualMode = am?.ringerMode
                 val directMatch = when (targetMode) {
-                    AudioManager.RINGER_MODE_SILENT -> actualMode == AudioManager.RINGER_MODE_SILENT || zenAfter > 0
+                    AudioManager.RINGER_MODE_SILENT -> actualMode == AudioManager.RINGER_MODE_SILENT || zenAfter == 2 || zenAfter == 3
                     AudioManager.RINGER_MODE_VIBRATE -> actualMode == AudioManager.RINGER_MODE_VIBRATE && zenAfter == 0
                     else -> actualMode == AudioManager.RINGER_MODE_NORMAL && zenAfter == 0
                 }
@@ -587,8 +587,8 @@ object DeviceControlHelper {
 
     private fun toggleHotspot(context: Context, enable: Boolean): Boolean {
         if (enable) {
-            // 1. Privileged UID 0 app_process bridge (configures 5 GHz preferred with 2.4 GHz fallback + removes timeout)
-            if (TrrnRootBridgeClient.setHotspot(context, true, band = "auto")) {
+            // 1. Privileged UID 0 app_process bridge (locked to 2.4 GHz + removes auto-shutdown timeout)
+            if (TrrnRootBridgeClient.setHotspot(context, true, band = "2.4")) {
                 Thread.sleep(700L)
                 if (ActualChecklistHelper.isHotspotActive()) return true
             }
@@ -601,7 +601,7 @@ object DeviceControlHelper {
                 Thread.sleep(700L)
                 if (ActualChecklistHelper.isHotspotActive()) return true
             }
-            // 3. SoftAP fallback using saved SSID/password (never open a passwordless hotspot)
+            // 3. SoftAP fallback using saved SSID/password locked to 2.4 GHz (-b 2)
             val prefs = com.trrn.relay.data.AppPreferences(context)
             val savedSsid = prefs.getHotspotSsid().ifBlank { "SimpleCall-Hotspot" }.replace("'", "'\"'\"'")
             val rawPass = prefs.getHotspotPassword()
@@ -609,9 +609,9 @@ object DeviceControlHelper {
                 return false
             }
             val savedPass = rawPass.replace("'", "'\"'\"'")
-            val softAp5 = "cmd wifi start-softap '$savedSsid' wpa2 '$savedPass' -b 5 2>/dev/null || true"
-            val out5 = runRootOutput(softAp5)
-            if (out5.contains("started", ignoreCase = true) || out5.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()) {
+            val softAp2 = "cmd wifi start-softap '$savedSsid' wpa2 '$savedPass' -b 2 2>/dev/null || true"
+            val out2 = runRootOutput(softAp2)
+            if (out2.contains("started", ignoreCase = true) || out2.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()) {
                 return true
             }
             val softApCmd = "cmd wifi start-softap '$savedSsid' wpa2 '$savedPass' 2>/dev/null || true"
@@ -619,7 +619,7 @@ object DeviceControlHelper {
             return out.contains("started", ignoreCase = true) || out.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()
         } else {
             val ok = runRoot("cmd connectivity stop-tethering wifi 2>/dev/null; cmd wifi stop-softap 2>/dev/null")
-            val bridgeOk = TrrnRootBridgeClient.setHotspot(context, false, band = "auto")
+            val bridgeOk = TrrnRootBridgeClient.setHotspot(context, false, band = "2.4")
             return ok || bridgeOk
         }
     }

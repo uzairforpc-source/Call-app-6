@@ -55,16 +55,23 @@ class GatewayAudioBridge(
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var incallMusicEnabledSet: Boolean = false
     @Volatile private var uplinkUsesVoiceStream: Boolean = false
-    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(12) // 240ms hard ceiling for burst Wi-Fi tolerance
+    private data class ReorderEntry(
+        val flags: Int,
+        val payload: ByteArray,
+        val isPreDecoded: Boolean
+    )
+
+    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(20) // 400ms hard ceiling for burst 2.4 GHz Wi-Fi tolerance
     private val reorderLock = Any()
-    private val reorderSlots = HashMap<Int, ByteArray>()
+    private val reorderSlots = HashMap<Int, ReorderEntry>()
     private var hasExpectedSeq: Boolean = false
     private var expectedSeq: Int = 0
     private var lastRxArrivalNs: Long = 0L
     private var smoothedJitterMs: Double = 8.0
-    @Volatile private var adaptivePrebufferFrames: Int = 3 // 2..5 frames (40..100ms)
-    @Volatile private var adaptiveMaxQueueFrames: Int = 8  // 6..12 frames (120..240ms)
-    @Volatile private var adaptiveReorderCap: Int = 3      // 2..6 slots (40..120ms)
+    @Volatile private var adaptivePrebufferFrames: Int = 4 // 3..6 frames (60..120ms)
+    @Volatile private var adaptiveMaxQueueFrames: Int = 12 // 10..20 frames (200..400ms)
+    @Volatile private var adaptiveReorderCap: Int = 5      // 4..8 slots (80..160ms)
+    private var consecutiveWriteErrors: Int = 0
     private var dcPrevIn: Float = 0f
     private var dcPrevOut: Float = 0f
     private var lastUplinkSample: Int = 0
@@ -117,7 +124,7 @@ class GatewayAudioBridge(
             AudioHalStatus.UNSUPPORTED_VOICE_CALL_SOURCE ->
                 "Audio HAL rejected VOICE_CALL / VOICE_DOWNLINK capture source."
             AudioHalStatus.NO_ROOT_PRIVILEGE ->
-                "Privileged permissions CAPTURE_AUDIO_OUTPUT / MODIFY_AUDIO_ROUTING not granted. Enable/update Simple Call System Power Module v3.0.0 in Magisk and reboot."
+                "Privileged permissions CAPTURE_AUDIO_OUTPUT / MODIFY_AUDIO_ROUTING not granted. Enable/update Simple Call System Power Module v3.0.4 in Magisk and reboot."
         }
 
         return AudioCapabilityReport(
@@ -144,12 +151,12 @@ class GatewayAudioBridge(
             return report
         }
 
-        // 1. Setup AudioTrack routed to TYPE_TELEPHONY for smooth low-latency uplink injection (80ms buffer)
+        // 1. Setup AudioTrack routed to TYPE_TELEPHONY for smooth low-latency uplink injection (120ms min buffer)
         val minTrackBuf = AudioTrack.getMinBufferSize(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 6)
 
         if (report.telephonyOutputDevice != null) {
             // Enable Qualcomm incall_music path (harmless no-op on MTK/Samsung)
@@ -225,7 +232,7 @@ class GatewayAudioBridge(
                 audioTrack = createdTrack
             } else {
                 uplinkUsesVoiceStream = false
-                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY (if AudioPolicy says 'modify phone state not allowed', install System Power Module v3.0.0 and reboot).")
+                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY (if AudioPolicy says 'modify phone state not allowed', install System Power Module v3.0.4 and reboot).")
             }
         } else {
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")
@@ -295,6 +302,7 @@ class GatewayAudioBridge(
         dcPrevOut = 0f
         lastUplinkSample = 0
         uplinkHadUnderrun = false
+        consecutiveWriteErrors = 0
         txFrameCount.set(0)
         rxFrameCount.set(0)
         nonZeroTxFrames.set(0)
@@ -356,29 +364,46 @@ class GatewayAudioBridge(
             playbackJob = scope.launch(Dispatchers.IO) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 val silenceFrame = ByteArray(TrrnConstants.PCM_BYTES_PER_FRAME)
+                val primeBatch = ArrayDeque<ByteArray>()
                 var primed = false
+                var primeWaits = 0
                 var emptyPolls = 0
                 while (isActive && running.get()) {
                     if (!primed) {
-                        val first = uplinkQueue.poll(18L, TimeUnit.MILLISECONDS)
-                        if (first == null) {
-                            // Continuous silence keepalive prevents AudioFlinger BUFFER TIMEOUT during dialing/pauses
-                            if (!writeUplinkChunk(activeTrack, silenceFrame, expectedSink, isKeepalive = true)) break
-                            continue
+                        val next = uplinkQueue.poll(18L, TimeUnit.MILLISECONDS)
+                        if (next != null) {
+                            primeBatch.addLast(next)
+                            while (primeBatch.size < adaptivePrebufferFrames.coerceIn(2, 6)) {
+                                val more = uplinkQueue.poll() ?: break
+                                primeBatch.addLast(more)
+                            }
+                            if (primeBatch.size >= adaptivePrebufferFrames.coerceIn(2, 6) || primeWaits >= 2) {
+                                primed = true
+                                primeWaits = 0
+                                emptyPolls = 0
+                                uplinkHadUnderrun = true
+                                val head = primeBatch.removeFirst()
+                                if (!writeUplinkChunk(activeTrack, head, expectedSink)) break
+                                continue
+                            }
+                            primeWaits++
+                        } else if (primeBatch.isNotEmpty()) {
+                            primeWaits++
+                            if (primeWaits >= 2) {
+                                primed = true
+                                primeWaits = 0
+                                emptyPolls = 0
+                                uplinkHadUnderrun = true
+                                val head = primeBatch.removeFirst()
+                                if (!writeUplinkChunk(activeTrack, head, expectedSink)) break
+                                continue
+                            }
                         }
-                        val targetCushion = (adaptivePrebufferFrames - 1).coerceIn(1, 3)
-                        var waitedMs = 0L
-                        while (uplinkQueue.size < targetCushion && waitedMs < 36L && running.get()) {
-                            kotlinx.coroutines.delay(10L)
-                            waitedMs += 10L
-                        }
-                        primed = true
-                        emptyPolls = 0
-                        uplinkHadUnderrun = true
-                        if (!writeUplinkChunk(activeTrack, first, expectedSink)) break
+                        // Continuous silence keepalive prevents AudioFlinger BUFFER TIMEOUT during dialing/priming
+                        if (!writeUplinkChunk(activeTrack, silenceFrame, expectedSink, isKeepalive = true)) break
                         continue
                     }
-                    val next = uplinkQueue.poll(20L, TimeUnit.MILLISECONDS)
+                    val next = if (primeBatch.isNotEmpty()) primeBatch.removeFirst() else uplinkQueue.poll(20L, TimeUnit.MILLISECONDS)
                     if (next != null) {
                         emptyPolls = 0
                         if (!writeUplinkChunk(activeTrack, next, expectedSink)) break
@@ -450,11 +475,18 @@ class GatewayAudioBridge(
         }
         if (written < 0) {
             writeErrorCount.incrementAndGet()
+            consecutiveWriteErrors++
             if (writeErrorLogged.compareAndSet(false, true)) {
                 onDiagnostic("ERROR: Uplink AudioTrack.write returned $written (state=${activeTrack.playState}).")
             }
+            if (consecutiveWriteErrors >= 25) {
+                onDiagnostic("ERROR: Stopping uplink writer after $consecutiveWriteErrors consecutive AudioTrack.write errors.")
+                return false
+            }
+            runCatching { Thread.sleep(15L) }
             return true
         }
+        consecutiveWriteErrors = 0
         if (written > 0 && !isKeepalive) {
             val total = writtenUplinkFrames.incrementAndGet()
             val shouldCheckRoute = total == 1L || total == 10L || total == 25L || total == 60L || (total > 60L && total % 60L == 0L)
@@ -513,6 +545,22 @@ class GatewayAudioBridge(
     }
 
     fun writeRemoteUplinkPcm(seq: Int, pcmFrame: ByteArray) {
+        enqueueReorderEntry(seq, ReorderEntry(flags = 0, payload = pcmFrame, isPreDecoded = true))
+    }
+
+    fun writeRemoteUplinkRawFrame(seq: Int, flags: Int, payload: ByteArray) {
+        enqueueReorderEntry(seq, ReorderEntry(flags = flags, payload = payload, isPreDecoded = false))
+    }
+
+    private fun decodeEntry(entry: ReorderEntry): ByteArray? {
+        return if (entry.isPreDecoded) {
+            entry.payload.takeIf { it.isNotEmpty() }
+        } else {
+            onDecodeRawFrame?.invoke(entry.flags, entry.payload)?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun enqueueReorderEntry(seq: Int, entry: ReorderEntry) {
         if (!running.get()) return
         if (audioTrack == null) {
             if (droppedNoTrackLogged.compareAndSet(false, true)) {
@@ -527,16 +575,16 @@ class GatewayAudioBridge(
             if (!hasExpectedSeq) {
                 hasExpectedSeq = true
                 expectedSeq = seq + 1
-                ordered.add(pcmFrame)
+                decodeEntry(entry)?.let { ordered.add(it) }
             } else {
                 val delta = seq - expectedSeq
                 when {
                     delta == 0 -> {
-                        ordered.add(pcmFrame)
+                        decodeEntry(entry)?.let { ordered.add(it) }
                         expectedSeq++
                         while (true) {
                             val next = reorderSlots.remove(expectedSeq) ?: break
-                            ordered.add(next)
+                            decodeEntry(next)?.let { ordered.add(it) }
                             expectedSeq++
                         }
                     }
@@ -546,30 +594,42 @@ class GatewayAudioBridge(
                     delta <= -40 || delta > 40 -> {
                         reorderSlots.clear()
                         expectedSeq = seq + 1
-                        ordered.add(pcmFrame)
+                        decodeEntry(entry)?.let { ordered.add(it) }
                     }
                     else -> {
                         if (!reorderSlots.containsKey(seq)) {
-                            reorderSlots[seq] = pcmFrame
+                            reorderSlots[seq] = entry
                         }
                         while (reorderSlots.size > adaptiveReorderCap) {
                             val minKey = reorderSlots.keys.minOrNull() ?: break
+                            val minEntry = reorderSlots.remove(minKey) ?: break
                             val gap = minKey - expectedSeq
-                            if (gap in 1..2) {
+                            if (gap in 1..4) {
                                 smoothedJitterMs = (smoothedJitterMs + 6.0).coerceAtMost(120.0)
                                 applyAdaptiveProfileLocked()
-                                repeat(gap) {
-                                    onConcealFrame?.invoke()?.let { plc ->
-                                        if (plc.isNotEmpty()) ordered.add(plc)
+                                if (gap > 1) {
+                                    repeat(gap - 1) {
+                                        onConcealFrame?.invoke()?.let { plc ->
+                                            if (plc.isNotEmpty()) ordered.add(plc)
+                                        }
                                     }
                                 }
+                                val recovered = if (!minEntry.isPreDecoded && (minEntry.flags and 0x04) != 0) {
+                                    onDecodeFecFrame?.invoke(minEntry.flags, minEntry.payload)
+                                        ?.takeIf { it.isNotEmpty() }
+                                } else {
+                                    null
+                                }
+                                val filler = recovered ?: onConcealFrame?.invoke()
+                                if (filler != null && filler.isNotEmpty()) {
+                                    ordered.add(filler)
+                                }
                             }
-                            val minFrame = reorderSlots.remove(minKey) ?: break
                             expectedSeq = minKey + 1
-                            ordered.add(minFrame)
+                            decodeEntry(minEntry)?.let { ordered.add(it) }
                             while (true) {
                                 val next = reorderSlots.remove(expectedSeq) ?: break
-                                ordered.add(next)
+                                decodeEntry(next)?.let { ordered.add(it) }
                                 expectedSeq++
                             }
                         }
@@ -596,10 +656,10 @@ class GatewayAudioBridge(
         }
         val boostedFrame = VoiceBoostProcessor.applyCopy(pcmFrame, voiceBoostPercent)
         onUplinkTap?.invoke(boostedFrame)
-        // Adaptively cap queue depth so latency shrinks on strong Wi-Fi and relaxes on weak Wi-Fi
-        val maxCap = adaptiveMaxQueueFrames.coerceIn(6, 12)
+        // Adaptively cap queue depth so latency stays crisp without cutting words on 2.4 GHz Wi-Fi
+        val maxCap = adaptiveMaxQueueFrames.coerceIn(10, 20)
         if (uplinkQueue.size >= maxCap || !uplinkQueue.offer(boostedFrame)) {
-            val targetKeep = (adaptivePrebufferFrames + 1).coerceIn(3, maxCap - 1)
+            val targetKeep = (adaptivePrebufferFrames + 2).coerceIn(4, maxCap - 1)
             while (uplinkQueue.size > targetKeep) {
                 uplinkQueue.poll()
             }
@@ -631,24 +691,24 @@ class GatewayAudioBridge(
     private fun applyAdaptiveProfileLocked() {
         when {
             smoothedJitterMs < 6.0 -> {
-                adaptivePrebufferFrames = 2 // 40ms strong Wi-Fi / hotspot
-                adaptiveMaxQueueFrames = 6  // 120ms
-                adaptiveReorderCap = 2      // 40ms
+                adaptivePrebufferFrames = 3  // 60ms strong 2.4 GHz hotspot
+                adaptiveMaxQueueFrames = 10  // 200ms
+                adaptiveReorderCap = 4       // 80ms
             }
             smoothedJitterMs < 18.0 -> {
-                adaptivePrebufferFrames = 3 // 60ms normal Wi-Fi
-                adaptiveMaxQueueFrames = 8  // 160ms
-                adaptiveReorderCap = 3      // 60ms
+                adaptivePrebufferFrames = 4  // 80ms normal 2.4 GHz Wi-Fi
+                adaptiveMaxQueueFrames = 12  // 240ms
+                adaptiveReorderCap = 5       // 100ms
             }
             smoothedJitterMs < 35.0 -> {
-                adaptivePrebufferFrames = 4 // 80ms weak Wi-Fi
-                adaptiveMaxQueueFrames = 10 // 200ms
-                adaptiveReorderCap = 4      // 80ms
+                adaptivePrebufferFrames = 5  // 100ms weak Wi-Fi
+                adaptiveMaxQueueFrames = 16  // 320ms
+                adaptiveReorderCap = 6       // 120ms
             }
             else -> {
-                adaptivePrebufferFrames = 5 // 100ms very weak Wi-Fi
-                adaptiveMaxQueueFrames = 12 // 240ms
-                adaptiveReorderCap = 6      // 120ms
+                adaptivePrebufferFrames = 6  // 120ms very weak Wi-Fi
+                adaptiveMaxQueueFrames = 20  // 400ms
+                adaptiveReorderCap = 8       // 160ms
             }
         }
     }
@@ -699,6 +759,8 @@ class GatewayAudioBridge(
     @Volatile var onDownlinkTap: ((ByteArray) -> Unit)? = null
     @Volatile var onUplinkTap: ((ByteArray) -> Unit)? = null
     @Volatile var onConcealFrame: (() -> ByteArray?)? = null
+    @Volatile var onDecodeRawFrame: ((Int, ByteArray) -> ByteArray?)? = null
+    @Volatile var onDecodeFecFrame: ((Int, ByteArray) -> ByteArray?)? = null
 
     private fun hasAudiblePcm(frame: ByteArray, threshold: Int): Boolean {
         var i = 0

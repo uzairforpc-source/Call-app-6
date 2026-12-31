@@ -145,24 +145,12 @@ struct IosSettingsView: View {
                     }
                     .disabled(!isConnected)
 
-                    Picker("Hotspot Band", selection: Binding(
-                        get: {
-                            let b = dev.hotspotBand.lowercased()
-                            if b.contains("2.4") && !b.contains("auto") && !b.contains("pref") { return "2.4" }
-                            if b == "5" || (b.contains("5") && !b.contains("auto") && !b.contains("pref")) { return "5" }
-                            return "auto"
-                        },
-                        set: { band in
-                            CallHaptics.controlTap()
-                            client.setHotspotBandPreference(band)
-                        }
-                    )) {
-                        Text("Auto (5→2.4)").tag("auto")
-                        Text("5 GHz").tag("5")
-                        Text("2.4 GHz").tag("2.4")
+                    LabeledContent {
+                        Text("2.4 GHz")
+                            .foregroundColor(.secondary)
+                    } label: {
+                        Label("Hotspot Band", systemImage: "dot.radiowaves.up.forward")
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(!isConnected)
 
                     Toggle(isOn: Binding(
                         get: { dev.bluetoothEnabled },
@@ -607,7 +595,7 @@ struct IosSettingsView: View {
                         HStack {
                             Label("App Info & Diagnostics", systemImage: "info.circle.fill")
                             Spacer()
-                            Text("v3.0.3")
+                            Text("v3.0.4")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -723,7 +711,7 @@ struct IosSettingsView: View {
             default: return "Offline"
             }
         }()
-        let band = dev.hotspotBand.isEmpty ? "Auto" : dev.hotspotBand
+        let band = dev.hotspotBand.isEmpty ? "2.4 GHz" : dev.hotspotBand
         return "\(src) · Hotspot \(band)"
     }
 
@@ -970,7 +958,7 @@ private struct AppInfoSheet: View {
         NavigationStack {
             List {
                 Section("About Phone") {
-                    LabeledContent("Version", value: "3.0.3")
+                    LabeledContent("Version", value: "3.0.4")
                     if !client.peerAppVersionName.isEmpty {
                         LabeledContent("Android App", value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))")
                     }

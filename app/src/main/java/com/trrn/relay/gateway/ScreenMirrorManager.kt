@@ -302,6 +302,12 @@ class ScreenMirrorManager(
     }
 
     private fun recordTcpAuthFailure(clientIp: String, nowMs: Long) {
+        if (tcpAuthFailures.size > 64) {
+            tcpAuthFailures.entries.removeIf { it.value.second > 0L && nowMs > it.value.second + 60_000L }
+            if (tcpAuthFailures.size > 128) {
+                tcpAuthFailures.clear()
+            }
+        }
         val prev = tcpAuthFailures[clientIp]
         val count = (prev?.first ?: 0) + 1
         val lockedUntil = if (count >= 5) nowMs + 30_000L * (1L shl (count - 5).coerceAtMost(4)) else 0L
@@ -1196,6 +1202,7 @@ class ScreenMirrorManager(
     }
 
     private fun normToPx(norm: Double, maxPx: Int): Int {
+        if (!norm.isFinite()) return 0
         val clamped = norm.coerceIn(0.0, 1.0)
         return (clamped * maxOf(1, maxPx - 1)).roundToInt().coerceIn(0, maxOf(0, maxPx - 1))
     }

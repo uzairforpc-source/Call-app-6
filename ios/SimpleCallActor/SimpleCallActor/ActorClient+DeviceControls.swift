@@ -130,16 +130,17 @@ extension ActorClient {
     }
 
     func setHotspotBandPreference(_ band: String) {
+        _ = band
         guard connectionState == .connected && isSocketAlive else { return }
-        remoteDeviceState.hotspotBand = band
+        remoteDeviceState.hotspotBand = "2.4ghz"
         syncControlWidgetSnapshot()
         sendEnvelope(
             SignalingEnvelope(
                 type: "HOTSPOT_BAND",
                 deviceId: deviceId,
                 requestId: UUID().uuidString,
-                controlValue: band,
-                hotspotBand: band
+                controlValue: "2.4",
+                hotspotBand: "2.4"
             )
         )
     }

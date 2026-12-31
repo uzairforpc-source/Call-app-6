@@ -16,12 +16,11 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * True-Bond Hotspot & Wi-Fi Bridge Manager (Root):
  * 1. Keeps Android SoftAP hotspot ALWAYS ON so the iPhone stays bonded over the lowest-latency link.
- * 2. Prefers 5 GHz hotspot for calling and automatically falls back to 2.4 GHz if hardware/driver
- *    refuses concurrent 5 GHz SoftAP + Wi-Fi client (STA) mode.
+ * 2. Locks Hotspot to 2.4 GHz for reliable, lower-drop call audio and rock-solid STA+AP concurrency.
  * 3. Never turns Wi-Fi OFF because the iPhone is on Hotspot, and never turns Hotspot OFF when
  *    Android connects to an external Wi-Fi network.
  * 4. Scans, connects, and disconnects Android's external Wi-Fi via root and keeps NAT/tethering
- *    forwarding active so internet flows Wi-Fi -> Hotspot -> iPhone (falling back to Mobile Data).
+ *    forwarding active: shares Wi-Fi when connected, otherwise shares Mobile Data strictly when ON.
  */
 class SmartNetworkManager(
     private val context: Context,
@@ -37,8 +36,8 @@ class SmartNetworkManager(
     private val hotspotActive = AtomicBoolean(false)
     private val forcedHotspotPinUntilOtherNetwork = AtomicBoolean(false)
     @Volatile private var forcedHotspotUntilMs = 0L
-    @Volatile private var activeHotspotBand: String = "5ghz"
-    @Volatile private var preferredHotspotBand: String = "auto"
+    @Volatile private var activeHotspotBand: String = "2.4ghz"
+    @Volatile private var preferredHotspotBand: String = "2.4ghz"
     private var lastHotspotRetryMs = 0L
     private var lastBridgeCheckMs = 0L
     private var softApTimeoutDisabled = false
@@ -103,13 +102,8 @@ class SmartNetworkManager(
 
     fun getPreferredHotspotBand(): String = preferredHotspotBand
 
-    fun setPreferredHotspotBand(band: String) {
-        val clean = when (band.lowercase()) {
-            "2.4", "2g", "2ghz", "2.4ghz" -> "2.4ghz"
-            "5", "5g", "5ghz" -> "5ghz"
-            else -> "auto"
-        }
-        preferredHotspotBand = clean
+    fun setPreferredHotspotBand(@Suppress("UNUSED_PARAMETER") band: String) {
+        preferredHotspotBand = "2.4ghz"
         dataSession5GhzDone = false
         lastDataBandSwitchAttemptMs = 0L
         lastBandConfigWritten = ""
@@ -118,16 +112,28 @@ class SmartNetworkManager(
         wakeSignal.set(true)
     }
 
+    private fun isMobileDataEnabledQuick(): Boolean {
+        return runCatching {
+            val subId = android.telephony.SubscriptionManager.getDefaultDataSubscriptionId()
+            if (subId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                val tm = context.getSystemService(android.telephony.TelephonyManager::class.java)
+                    ?.createForSubscriptionId(subId)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && tm != null) {
+                    return@runCatching tm.isDataEnabled
+                }
+                val bySub = android.provider.Settings.Global.getInt(context.contentResolver, "mobile_data$subId", -1)
+                if (bySub == 0 || bySub == 1) return@runCatching bySub == 1
+            }
+            android.provider.Settings.Global.getInt(context.contentResolver, "mobile_data", 0) == 1
+        }.getOrDefault(false)
+    }
+
     fun getInternetSource(): String {
         val wifiSsid = readCurrentWifiSsid()
         if (!wifiSsid.isNullOrBlank() && wifiManager?.isWifiEnabled == true) {
             return "wifi"
         }
-        val dataOn = runCatching {
-            val snap = DeviceControlHelper.getState(context)
-            snap.mobileDataEnabled
-        }.getOrDefault(false)
-        return if (dataOn) "mobile_data" else "none"
+        return if (isMobileDataEnabledQuick()) "mobile_data" else "none"
     }
 
     fun getEffectiveHotspotCredentials(forceRefresh: Boolean = false): Pair<String, String> {
@@ -270,8 +276,7 @@ class SmartNetworkManager(
         prefs.rememberSharedWifiSsid(cleanSsid)
         if (!ActualChecklistHelper.isHotspotActive() && !isInActiveCall()) {
             val (hsSsid, hsPass) = getEffectiveHotspotCredentials()
-            // Hardware may have rejected 5 GHz concurrent with STA — auto-fallback to 2.4 GHz
-            onLog("Hotspot dropped after joining Wi-Fi $cleanSsid — restoring Hotspot (5 GHz -> 2.4 GHz fallback)...")
+            onLog("Hotspot dropped after joining Wi-Fi $cleanSsid — restoring Hotspot on 2.4 GHz...")
             enableHotspotPrefer5GhzWithFallback(hsSsid, hsPass)
         }
         ensureInternetBridgeRules()
@@ -301,7 +306,7 @@ class SmartNetworkManager(
             val initialHotspot = ActualChecklistHelper.isHotspotActive()
             hotspotActive.set(initialHotspot)
             if (initialHotspot) {
-                activeHotspotBand = detectActiveHotspotBand().ifBlank { "5ghz" }
+                activeHotspotBand = detectActiveHotspotBand().ifBlank { "2.4ghz" }
                 ensureInternetBridgeRules()
                 updateStatus("True-Bond Hotspot ON ($initSsid · ${activeHotspotBand.uppercase()})")
             }
@@ -386,38 +391,23 @@ class SmartNetworkManager(
 
     private fun enableHotspotPrefer5GhzWithFallback(ssid: String, password: String): Boolean {
         disableOsSoftApTimeout()
-        val tryOrder = when (preferredHotspotBand) {
-            "2.4ghz" -> listOf("2.4", "5")
-            "5ghz" -> listOf("5", "2.4")
-            else -> listOf("5", "auto", "2.4")
-        }
-        for (band in tryOrder) {
-            val bandLabel = if (band == "5") "5ghz" else if (band == "2.4") "2.4ghz" else "auto"
-            val ok = tryEnableHotspotOnBand(ssid, password, band)
-            if (ok) {
-                val actual = detectActiveHotspotBand().ifBlank { bandLabel }
-                activeHotspotBand = actual
-                if (band == "2.4" && preferredHotspotBand != "2.4ghz") {
-                    onLog("5 GHz SoftAP unavailable concurrently — auto-fallback to 2.4 GHz active.")
-                } else {
-                    onLog("Always-on Hotspot active on ${actual.uppercase()}.")
-                }
-                return true
-            }
-            if (band == "5") {
-                onLog("5 GHz Hotspot start failed — trying automatic/2.4 GHz fallback...")
-            }
+        val ok = tryEnableHotspotOnBand(ssid, password, "2.4")
+        if (ok) {
+            val actual = detectActiveHotspotBand().ifBlank { "2.4ghz" }
+            activeHotspotBand = actual
+            onLog("Always-on Hotspot active on ${actual.uppercase()} (2.4 GHz lock).")
+            return true
         }
         return false
     }
 
-    private fun tryEnableHotspotOnBand(ssid: String, password: String, band: String): Boolean {
+    private fun tryEnableHotspotOnBand(ssid: String, password: String, @Suppress("UNUSED_PARAMETER") band: String): Boolean {
         val safeSsid = shQuote(ssid)
         val safePass = shQuote(password)
-        val cliBand = if (band == "5") "5" else "2"
+        val cliBand = "2"
 
-        // 1. Root app_process bridge sets SoftApConfiguration band (5 GHz or 2.4 GHz) + starts tethering with NAT
-        if (TrrnRootBridgeClient.setHotspot(context, true, band = band)) {
+        // 1. Root app_process bridge sets SoftApConfiguration band = 2.4 GHz + starts tethering with NAT
+        if (TrrnRootBridgeClient.setHotspot(context, true, band = "2.4")) {
             if (waitForHotspotUp("", timeoutMs = 2_000L)) {
                 return true
             }
@@ -439,108 +429,35 @@ class SmartNetworkManager(
         return false
     }
 
-    private fun reconcileHotspotBandForConnection(wifiSsid: String?, detectedBand: String, now: Long) {
+    private fun reconcileHotspotBandForConnection(@Suppress("UNUSED_PARAMETER") wifiSsid: String?, detectedBand: String, now: Long) {
         if (!RootShell.hasRoot()) return
-        val onWifiSta = !wifiSsid.isNullOrBlank() && wifiManager?.isWifiEnabled == true
-        val internetSource = if (onWifiSta) "wifi" else getInternetSource()
-        val onMobileDataOnly = !onWifiSta && (internetSource == "mobile_data" || wifiManager?.isWifiEnabled != true)
-
-        if (onMobileDataOnly) {
-            if (onDataSinceMs == 0L) onDataSinceMs = now
-            // Respect explicit 2.4 GHz lock from the user.
-            if (preferredHotspotBand == "2.4ghz") {
-                if (lastBandConfigWritten != "2.4") {
-                    if (TrrnRootBridgeClient.setHotspotBandOnly(context, "2.4")) {
-                        lastBandConfigWritten = "2.4"
-                    }
-                }
-                if (explicitBandSwitchPending && detectedBand == "5ghz" && !isInActiveCall() &&
-                    now - lastDataBandSwitchAttemptMs >= BAND_SWITCH_COOLDOWN_MS
-                ) {
-                    lastDataBandSwitchAttemptMs = now
-                    explicitBandSwitchPending = false
-                    switchHotspotToBandSafely("2.4")
-                }
-                return
-            }
-
-            // Always persist SoftApConfiguration = 5 GHz while on Mobile Data (zero disconnect).
-            if (lastBandConfigWritten != "5") {
-                if (TrrnRootBridgeClient.setHotspotBandOnly(context, "5")) {
-                    lastBandConfigWritten = "5"
-                }
-            }
-
-            // Already running on 5 GHz: keep untouched with zero disconnect!
-            if (detectedBand == "5ghz") {
-                dataSession5GhzDone = true
-                pendingOnData5GhzSwitch.set(false)
-                explicitBandSwitchPending = false
-                return
-            }
-
-            // Never restart if frequency could not be positively detected as 2.4 GHz.
-            if (detectedBand != "2.4ghz") return
-
-            // Wait brief debounce so Wi-Fi roaming/flicker never causes an unnecessary band switch.
-            if (!explicitBandSwitchPending && now - onDataSinceMs < ON_DATA_5GHZ_DEBOUNCE_MS) return
-
-            // Never drop an active call; defer until onCallEnded().
-            if (isInActiveCall()) {
-                if (pendingOnData5GhzSwitch.compareAndSet(false, true)) {
-                    onLog("On Mobile Data — deferring Hotspot 5 GHz upgrade until call ends.")
-                }
-                return
-            }
-
-            val shouldSwitch = !dataSession5GhzDone || pendingOnData5GhzSwitch.get() || explicitBandSwitchPending
-            if (shouldSwitch && now - lastDataBandSwitchAttemptMs >= BAND_SWITCH_COOLDOWN_MS) {
-                lastDataBandSwitchAttemptMs = now
-                dataSession5GhzDone = true
-                pendingOnData5GhzSwitch.set(false)
-                explicitBandSwitchPending = false
-                onLog("On Mobile Data — switching Hotspot from 2.4 GHz to 5 GHz (brief reconnect; skipped when already on 5 GHz or during calls)...")
-                switchHotspotToBandSafely("5")
-            }
-            return
-        }
-
-        // Connected to external Wi-Fi STA: reset mobile-data session markers.
         onDataSinceMs = 0L
         dataSession5GhzDone = false
         pendingOnData5GhzSwitch.set(false)
 
-        val desiredCfgBand = when (preferredHotspotBand) {
-            "5ghz" -> "5"
-            "2.4ghz" -> "2.4"
-            else -> "auto"
-        }
-        if (lastBandConfigWritten != desiredCfgBand) {
-            if (TrrnRootBridgeClient.setHotspotBandOnly(context, desiredCfgBand)) {
-                lastBandConfigWritten = desiredCfgBand
+        if (lastBandConfigWritten != "2.4") {
+            if (TrrnRootBridgeClient.setHotspotBandOnly(context, "2.4")) {
+                lastBandConfigWritten = "2.4"
             }
         }
 
-        // Only force a live restart while on Wi-Fi if the user explicitly tapped 5 GHz / 2.4 GHz.
-        if (explicitBandSwitchPending && desiredCfgBand != "auto") {
-            val expectedBand = if (desiredCfgBand == "5") "5ghz" else "2.4ghz"
-            if (detectedBand == expectedBand) {
-                explicitBandSwitchPending = false
-                return
-            }
-            if (!isInActiveCall() && detectedBand.isNotBlank() &&
-                now - lastDataBandSwitchAttemptMs >= BAND_SWITCH_COOLDOWN_MS
-            ) {
-                lastDataBandSwitchAttemptMs = now
-                explicitBandSwitchPending = false
-                onLog("Applying requested Hotspot band ($expectedBand)...")
-                switchHotspotToBandSafely(desiredCfgBand)
-            }
+        if (detectedBand == "2.4ghz") {
+            explicitBandSwitchPending = false
+            return
+        }
+
+        if (detectedBand == "5ghz" && !isInActiveCall() &&
+            now - lastDataBandSwitchAttemptMs >= BAND_SWITCH_COOLDOWN_MS
+        ) {
+            lastDataBandSwitchAttemptMs = now
+            explicitBandSwitchPending = false
+            onLog("Switching Hotspot from 5 GHz to locked 2.4 GHz band for stable call audio...")
+            switchHotspotToBandSafely("2.4")
         }
     }
 
-    private fun switchHotspotToBandSafely(targetBand: String): Boolean {
-        val ok = TrrnRootBridgeClient.switchHotspotBand(context, targetBand)
+    private fun switchHotspotToBandSafely(@Suppress("UNUSED_PARAMETER") targetBand: String): Boolean {
+        val ok = TrrnRootBridgeClient.switchHotspotBand(context, "2.4")
         if (ok && waitForHotspotUp("", timeoutMs = 3_500L)) {
             runCatching { Thread.sleep(600L) }
             val actual = detectActiveHotspotBand()
@@ -548,22 +465,17 @@ class SmartNetworkManager(
                 activeHotspotBand = actual
             }
             ensureInternetBridgeRules()
-            if (targetBand == "5" && actual == "5ghz") {
-                onLog("Hotspot upgraded to 5 GHz successfully.")
-                return true
-            }
-            if (targetBand == "2.4" && actual == "2.4ghz") {
-                onLog("Hotspot switched to 2.4 GHz successfully.")
+            if (actual == "2.4ghz") {
+                onLog("Hotspot locked to 2.4 GHz successfully.")
                 return true
             }
             if (actual.isNotBlank()) {
-                onLog("Hotspot running on ${actual.uppercase()} after band switch request ($targetBand).")
+                onLog("Hotspot running on ${actual.uppercase()} after 2.4 GHz switch request.")
                 return true
             }
         }
-        // Fallback so the user is never left without the hotspot bond if 5 GHz was rejected by the driver.
         val (hsSsid, hsPass) = getEffectiveHotspotCredentials()
-        onLog("Band switch to $targetBand GHz did not complete — restoring Hotspot bond (auto fallback)...")
+        onLog("2.4 GHz band switch did not complete — restoring Hotspot bond on 2.4 GHz...")
         val restored = enableHotspotPrefer5GhzWithFallback(hsSsid, hsPass)
         if (restored) {
             ensureInternetBridgeRules()
@@ -572,12 +484,29 @@ class SmartNetworkManager(
     }
 
     /**
-     * Ensures Linux forwarding allows hotspot clients (iPhone) to reach internet via active Wi-Fi (wlan0)
-     * first, falling back to Android mobile data (rmnet/ccmni) when Wi-Fi is off/unavailable.
-     * Also cleans up stale `wlan1` FORWARD rules left behind when the real SoftAP interface is `ap0`.
+     * Automatic internet sharing rules (never toggles Android mobile data itself):
+     * - If Wi-Fi (wlan0) is connected, share Wi-Fi to Hotspot clients.
+     * - Otherwise, share Android mobile data (rmnet/ccmni, excluding IMS/VoLTE interfaces)
+     *   strictly when Android mobile data is turned ON.
+     * - Also cleans up stale `wlan1` FORWARD rules when the real SoftAP interface is `ap0`.
      */
     private fun ensureInternetBridgeRules() {
         if (!RootShell.hasRoot()) return
+        val wifiConnected = !readCurrentWifiSsid().isNullOrBlank() && wifiManager?.isWifiEnabled == true
+        val shareMobileData = !wifiConnected && isMobileDataEnabledQuick()
+        val mobileNatBlock = if (shareMobileData) {
+            """
+              for MOB_IF in $(ip -o -4 addr show 2>/dev/null | awk '/inet /{print $2}' | sed 's/@.*//' | grep -E '^(rmnet|ccmni)' | grep -vi 'ims' | sort -u); do
+                iptables -t nat -C POSTROUTING -o "${'$'}MOB_IF" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "${'$'}MOB_IF" -j MASQUERADE 2>/dev/null || true
+              done
+            """.trimIndent()
+        } else {
+            """
+              for MOB_IF in $(ip -o -4 addr show 2>/dev/null | awk '/inet /{print $2}' | sed 's/@.*//' | grep -E '^(rmnet|ccmni)' | sort -u); do
+                while iptables -t nat -D POSTROUTING -o "${'$'}MOB_IF" -j MASQUERADE 2>/dev/null; do :; done
+              done
+            """.trimIndent()
+        }
         val cmd = """
             echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
             if ! ip -o -4 addr show wlan1 2>/dev/null | grep -q 'inet '; then
@@ -601,9 +530,7 @@ class SmartNetworkManager(
               if ip -o -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
                 iptables -t nat -C POSTROUTING -o wlan0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o wlan0 -j MASQUERADE 2>/dev/null || true
               fi
-              for MOB_IF in $(ip -o -4 addr show 2>/dev/null | awk '/inet /{print $2}' | sed 's/@.*//' | grep -E '^(rmnet|ccmni)' | sort -u); do
-                iptables -t nat -C POSTROUTING -o "${'$'}MOB_IF" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "${'$'}MOB_IF" -j MASQUERADE 2>/dev/null || true
-              done
+              $mobileNatBlock
             fi
         """.trimIndent()
         runSu(cmd)

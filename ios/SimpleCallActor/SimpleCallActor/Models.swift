@@ -757,7 +757,7 @@ struct RemoteDeviceState: Equatable {
     var hotspotEnabled: Bool = false
     var hotspotSsid: String = ""
     var hotspotPassword: String = ""
-    var hotspotBand: String = "auto"
+    var hotspotBand: String = "2.4ghz"
     var wifiEnabled: Bool = false
     var wifiSsid: String? = nil
     var internetSource: String = "none"
@@ -1114,6 +1114,37 @@ final class OpusCodec {
         #endif
     }
 
+    /// Decodes the embedded in-band FEC frame inside the next arriving Opus packet to recover a single dropped voice frame.
+    func decodeFec(_ opusPacket: Data) -> Data {
+        #if canImport(Copus)
+        guard !opusPacket.isEmpty else { return Data() }
+
+        decLock.lock()
+        defer { decLock.unlock() }
+        guard let dec = decoder else { return Data() }
+
+        let decodedSamples: Int32 = opusPacket.withUnsafeBytes { rawBuf in
+            let inBuf = rawBuf.bindMemory(to: UInt8.self)
+            return decPcm.withUnsafeMutableBufferPointer { outPtr in
+                guard let inBase = inBuf.baseAddress, let outBase = outPtr.baseAddress else { return -1 }
+                return opus_decode(dec, inBase, Int32(inBuf.count), outBase, frameSamples, 1)
+            }
+        }
+        guard decodedSamples > 0 else { return Data() }
+
+        let totalShorts = Int(decodedSamples * channels)
+        var out = [UInt8](repeating: 0, count: totalShorts * 2)
+        for i in 0..<totalShorts {
+            let bits = UInt16(bitPattern: decPcm[i])
+            out[i * 2] = UInt8(bits & 0xFF)
+            out[i * 2 + 1] = UInt8((bits >> 8) & 0xFF)
+        }
+        return Data(out)
+        #else
+        return Data()
+        #endif
+    }
+
     /// Synthesizes one smooth 20 ms concealment frame using Opus decoder vocal-tract state.
     func decodeLossConcealment() -> Data {
         #if canImport(Copus)
@@ -1161,9 +1192,9 @@ final class OpusCodec {
     private static func applyVoiceEncoderSettings(_ enc: OpaquePointer) {
         _ = trrn_opus_configure_voice_encoder(
             UnsafeMutableRawPointer(enc),
-            16_000,
+            24_000,
             5,
-            10,
+            15,
             1
         )
     }
@@ -1298,7 +1329,13 @@ final class UdpAudioCipher {
         return packet
     }
 
-    func decryptFrame(_ packet: Data) -> (UInt32, Data)? {
+    struct RawAudioFrame {
+        let sequence: UInt32
+        let flags: UInt8
+        let payload: Data
+    }
+
+    func decryptRawFrame(_ packet: Data) -> RawAudioFrame? {
         let minLength = ActorConstants.udpHeaderSize + ActorConstants.gcmNonceSize + ActorConstants.gcmTagSize
         guard packet.count >= minLength else { return nil }
         let frame = packet.startIndex == 0 ? packet : Data(packet)
@@ -1330,16 +1367,33 @@ final class UdpAudioCipher {
             return nil
         }
         guard replayWindow.accept(sequence) else { return nil }
+        return RawAudioFrame(sequence: sequence, flags: flags, payload: plaintext)
+    }
+
+    func decodeRawFrame(flags: UInt8, payload: Data) -> Data? {
         let pcm: Data
         if (flags & 0x04) != 0 {
-            pcm = opusCodec.decode(plaintext)
+            pcm = opusCodec.decode(payload)
         } else if (flags & 0x02) != 0 {
-            pcm = ImaAdpcmCodec.decode(plaintext, expectedSamples: ActorConstants.samplesPerFrame)
+            pcm = ImaAdpcmCodec.decode(payload, expectedSamples: ActorConstants.samplesPerFrame)
         } else {
-            pcm = plaintext
+            pcm = payload
         }
-        guard !pcm.isEmpty else { return nil }
-        return (sequence, pcm)
+        return pcm.isEmpty ? nil : pcm
+    }
+
+    func decodeFecFrame(flags: UInt8, payload: Data) -> Data? {
+        guard (flags & 0x04) != 0 else { return nil }
+        let pcm = opusCodec.decodeFec(payload)
+        return pcm.isEmpty ? nil : pcm
+    }
+
+    func decryptFrame(_ packet: Data) -> (UInt32, Data)? {
+        guard let raw = decryptRawFrame(packet),
+              let pcm = decodeRawFrame(flags: raw.flags, payload: raw.payload) else {
+            return nil
+        }
+        return (raw.sequence, pcm)
     }
 
     func concealFrame() -> Data? {

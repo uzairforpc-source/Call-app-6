@@ -58,7 +58,19 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var underrunSamples: Int = 0
     private var hasSeq: Bool = false
     private var expectedSeq: UInt32 = 0
-    private var reorderSlots: [UInt32: Data] = [:]
+    private struct BufferedAudioPacket {
+        let flags: UInt8
+        let payload: Data
+        let isPreDecoded: Bool
+    }
+
+    private enum PendingDecodeOp {
+        case frame(BufferedAudioPacket)
+        case fec(flags: UInt8, payload: Data)
+        case conceal(sampleCount: Int)
+    }
+
+    private var reorderSlots: [UInt32: BufferedAudioPacket] = [:]
     // Zero-alloc soft bass boost + DC blocker + gentle continuous speech leveling
     private var dcPrevIn: Float = 0.0
     private var dcPrevOut: Float = 0.0
@@ -69,16 +81,16 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var renderCalls: UInt64 = 0
 
     init(
-        capacity: Int = ActorConstants.samplesPerFrame * 30,      // 600ms ring headroom
-        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 3, // 60ms initial cushion
-        maxBuffered: Int = ActorConstants.samplesPerFrame * 8      // 160ms initial cap
+        capacity: Int = ActorConstants.samplesPerFrame * 32,      // 640ms ring headroom
+        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 4, // 80ms initial cushion
+        maxBuffered: Int = ActorConstants.samplesPerFrame * 12     // 240ms initial cap
     ) {
         self.capacity = capacity
-        self.minPrebuffer = ActorConstants.samplesPerFrame * 2     // 40ms strong Wi-Fi floor
-        self.maxPrebuffer = ActorConstants.samplesPerFrame * 5     // 100ms weak Wi-Fi ceiling
+        self.minPrebuffer = ActorConstants.samplesPerFrame * 3     // 60ms strong 2.4 GHz floor
+        self.maxPrebuffer = ActorConstants.samplesPerFrame * 6     // 120ms weak Wi-Fi ceiling
         self.adaptivePrebuffer = min(max(targetPrebuffer, self.minPrebuffer), self.maxPrebuffer)
         self.adaptiveMaxBuffered = max(maxBuffered, self.adaptivePrebuffer * 2)
-        self.adaptiveReorderCap = 4
+        self.adaptiveReorderCap = 5
         self.samples = [Int16](repeating: 0, count: capacity)
     }
 
@@ -103,25 +115,25 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private func applyAdaptiveProfileLocked() {
         let frame = ActorConstants.samplesPerFrame
         if smoothedJitterMs < 6.0 {
-            // Strong Wi-Fi / direct hotspot: lowest possible real-time delay
-            adaptivePrebuffer = max(minPrebuffer, frame * 2) // 40ms
-            adaptiveMaxBuffered = frame * 6                  // 120ms
-            adaptiveReorderCap = 2                           // 40ms
-        } else if smoothedJitterMs < 18.0 {
-            // Normal Wi-Fi
-            adaptivePrebuffer = min(maxPrebuffer, frame * 3) // 60ms
-            adaptiveMaxBuffered = frame * 8                  // 160ms
+            // Strong 2.4 GHz hotspot: low delay without chopping syllables
+            adaptivePrebuffer = max(minPrebuffer, frame * 3) // 60ms
+            adaptiveMaxBuffered = frame * 10                 // 200ms
             adaptiveReorderCap = 4                           // 80ms
+        } else if smoothedJitterMs < 18.0 {
+            // Normal 2.4 GHz Wi-Fi
+            adaptivePrebuffer = min(maxPrebuffer, frame * 4) // 80ms
+            adaptiveMaxBuffered = frame * 12                 // 240ms
+            adaptiveReorderCap = 5                           // 100ms
         } else if smoothedJitterMs < 35.0 {
             // Weak / congested Wi-Fi
-            adaptivePrebuffer = min(maxPrebuffer, frame * 4) // 80ms
-            adaptiveMaxBuffered = frame * 11                 // 220ms
-            adaptiveReorderCap = 5                           // 100ms
+            adaptivePrebuffer = min(maxPrebuffer, frame * 5) // 100ms
+            adaptiveMaxBuffered = frame * 16                 // 320ms
+            adaptiveReorderCap = 6                           // 120ms
         } else {
             // Very weak Wi-Fi: prioritize smooth continuous speech
-            adaptivePrebuffer = maxPrebuffer                 // 100ms
-            adaptiveMaxBuffered = frame * 14                 // 280ms
-            adaptiveReorderCap = 6                           // 120ms
+            adaptivePrebuffer = maxPrebuffer                 // 120ms
+            adaptiveMaxBuffered = frame * 20                 // 400ms
+            adaptiveReorderCap = 8                           // 160ms
         }
     }
 
@@ -139,9 +151,9 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         expectedSeq = 0
         lastPacketArrivalAt = 0
         smoothedJitterMs = 8.0
-        adaptivePrebuffer = ActorConstants.samplesPerFrame * 3
-        adaptiveMaxBuffered = ActorConstants.samplesPerFrame * 8
-        adaptiveReorderCap = 4
+        adaptivePrebuffer = ActorConstants.samplesPerFrame * 4
+        adaptiveMaxBuffered = ActorConstants.samplesPerFrame * 12
+        adaptiveReorderCap = 5
         reorderSlots.removeAll(keepingCapacity: true)
         dcPrevIn = 0.0
         dcPrevOut = 0.0
@@ -200,68 +212,146 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         }
     }
 
-    private func flushOrderedLocked() {
-        while let nextPcm = reorderSlots.removeValue(forKey: expectedSeq) {
-            enqueuePcmLocked(nextPcm)
+    private func drainOrderedOpsLocked(into ops: inout [PendingDecodeOp]) {
+        while let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
+            ops.append(.frame(nextPkt))
             expectedSeq = expectedSeq &+ 1
         }
     }
 
     func push(seq: UInt32, pcm: Data, concealProvider: (() -> Data?)? = nil) {
-        let sampleCount = pcm.count / 2
-        guard sampleCount > 0 else { return }
+        guard pcm.count >= 2 else { return }
+        pushRaw(
+            seq: seq,
+            flags: 0,
+            payload: pcm,
+            isPreDecoded: true,
+            decodeProvider: nil,
+            fecProvider: nil,
+            concealProvider: concealProvider
+        )
+    }
 
+    /// Reorders encrypted-verified frames strictly by sequence number *outside* the render lock
+    /// before invoking Opus decoding, preventing SILK predictor corruption and recovering single
+    /// dropped frames with in-band FEC before falling back to blind PLC.
+    func pushRaw(
+        seq: UInt32,
+        flags: UInt8,
+        payload: Data,
+        isPreDecoded: Bool = false,
+        decodeProvider: ((UInt8, Data) -> Data?)?,
+        fecProvider: ((UInt8, Data) -> Data?)?,
+        concealProvider: (() -> Data?)?
+    ) {
+        guard !payload.isEmpty else { return }
+        let incoming = BufferedAudioPacket(flags: flags, payload: payload, isPreDecoded: isPreDecoded)
         let now = CFAbsoluteTimeGetCurrent()
+        var pendingOps: [PendingDecodeOp] = []
+        var resetRing = false
+
         lock.lock()
         updateAdaptiveTargetsLocked(now: now)
         if !hasSeq {
             hasSeq = true
             expectedSeq = seq &+ 1
-            enqueuePcmLocked(pcm)
+            pendingOps.append(.frame(incoming))
         } else {
             let delta = Int32(bitPattern: seq &- expectedSeq)
             if delta == 0 {
-                enqueuePcmLocked(pcm)
+                pendingOps.append(.frame(incoming))
                 expectedSeq = expectedSeq &+ 1
-                flushOrderedLocked()
+                drainOrderedOpsLocked(into: &pendingOps)
             } else if delta < 0 && delta > -40 {
                 // Late / duplicate packet already emitted
                 lock.unlock()
                 return
             } else if delta <= -40 || delta > 40 {
                 // Stream restarted or jumped significantly
-                readIndex = 0
-                writeIndex = 0
-                count = 0
-                primed = false
-                resumeFadeSamplesRemaining = 48
-                resumeFromSample = lastSample
+                resetRing = true
                 reorderSlots.removeAll(keepingCapacity: true)
                 expectedSeq = seq &+ 1
-                enqueuePcmLocked(pcm)
+                pendingOps.append(.frame(incoming))
             } else {
-                // Slightly ahead (out-of-order Wi-Fi packet): adaptively hold 2–6 slots (40–120ms)
+                // Slightly ahead (out-of-order 2.4 GHz Wi-Fi packet): adaptively hold 4–8 slots (80–160ms)
                 if reorderSlots[seq] == nil {
-                    reorderSlots[seq] = pcm
+                    reorderSlots[seq] = incoming
                 }
                 while reorderSlots.count > adaptiveReorderCap {
-                    if let nextPcm = reorderSlots.removeValue(forKey: expectedSeq) {
-                        enqueuePcmLocked(nextPcm)
+                    if let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
+                        pendingOps.append(.frame(nextPkt))
                         expectedSeq = expectedSeq &+ 1
-                    } else if let minKey = reorderSlots.keys.min(by: { Int32(bitPattern: $0 &- expectedSeq) < Int32(bitPattern: $1 &- expectedSeq) }) {
+                    } else if let minKey = reorderSlots.keys.min(by: { Int32(bitPattern: $0 &- expectedSeq) < Int32(bitPattern: $1 &- expectedSeq) }),
+                              let minPkt = reorderSlots.removeValue(forKey: minKey) {
                         let gap = Int32(bitPattern: minKey &- expectedSeq)
-                        if gap > 0 && gap <= 3 {
+                        if gap > 0 && gap <= 4 {
                             bumpJitterLocked(byMs: 6.0)
-                            for _ in 0..<gap {
-                                concealLocked(sampleCount: sampleCount, plcData: concealProvider?())
+                            if gap > 1 {
+                                for _ in 0..<(gap - 1) {
+                                    pendingOps.append(.conceal(sampleCount: ActorConstants.samplesPerFrame))
+                                }
+                            }
+                            if !minPkt.isPreDecoded && (minPkt.flags & 0x04) != 0 {
+                                pendingOps.append(.fec(flags: minPkt.flags, payload: minPkt.payload))
+                            } else {
+                                pendingOps.append(.conceal(sampleCount: ActorConstants.samplesPerFrame))
                             }
                         }
-                        expectedSeq = minKey
-                        flushOrderedLocked()
+                        expectedSeq = minKey &+ 1
+                        pendingOps.append(.frame(minPkt))
+                        drainOrderedOpsLocked(into: &pendingOps)
                     } else {
                         break
                     }
                 }
+            }
+        }
+        lock.unlock()
+
+        guard !pendingOps.isEmpty || resetRing else { return }
+
+        // Decode strictly in sequence order outside UnfairLock so audio render thread never blocks.
+        var decodedFrames: [(pcm: Data?, concealCount: Int)] = []
+        decodedFrames.reserveCapacity(pendingOps.count)
+        for op in pendingOps {
+            switch op {
+            case .frame(let pkt):
+                if pkt.isPreDecoded {
+                    decodedFrames.append((pkt.payload, 0))
+                } else if let pcm = decodeProvider?(pkt.flags, pkt.payload), pcm.count >= 2 {
+                    decodedFrames.append((pcm, 0))
+                }
+            case .fec(let f, let data):
+                if let recovered = fecProvider?(f, data), recovered.count >= 2 {
+                    decodedFrames.append((recovered, 0))
+                } else if let plc = concealProvider?(), plc.count >= 2 {
+                    decodedFrames.append((plc, 0))
+                } else {
+                    decodedFrames.append((nil, ActorConstants.samplesPerFrame))
+                }
+            case .conceal(let sc):
+                if let plc = concealProvider?(), plc.count >= 2 {
+                    decodedFrames.append((plc, 0))
+                } else {
+                    decodedFrames.append((nil, sc))
+                }
+            }
+        }
+
+        lock.lock()
+        if resetRing {
+            readIndex = 0
+            writeIndex = 0
+            count = 0
+            primed = false
+            resumeFadeSamplesRemaining = 48
+            resumeFromSample = lastSample
+        }
+        for item in decodedFrames {
+            if let pcm = item.pcm {
+                enqueuePcmLocked(pcm)
+            } else {
+                concealLocked(sampleCount: item.concealCount, plcData: nil)
             }
         }
 
@@ -522,14 +612,14 @@ final class PcmMicResampler {
         let baseMicGain: Float = boostActive ? 2.2 : 1.4
         let maxMicGain: Float = boostActive ? 4.2 : 2.2
         let targetLevel: Float = boostActive ? 0.30 : 0.22
-        let speechStart: Float = boostActive ? 0.0022 : 0.004
+        let speechStart: Float = boostActive ? 0.0018 : 0.0032
         let speechSpan: Float = boostActive ? 0.006 : 0.010
         let envAttack: Float = boostActive ? 0.012 : 0.008
         let envRelease: Float = boostActive ? 0.0003 : 0.0004
         let gainSmooth: Float = boostActive ? 0.0018 : 0.0012
-        let gateOpen: Float = boostActive ? 0.0038 : 0.007
-        let gateClose: Float = boostActive ? 0.0012 : 0.0018
-        let gateFloor: Float = boostActive ? 0.55 : 0.65
+        let gateOpen: Float = boostActive ? 0.0028 : 0.0052
+        let gateClose: Float = boostActive ? 0.0010 : 0.0015
+        let gateFloor: Float = boostActive ? 0.80 : 0.85
         let limiterKnee: Float = boostActive ? 0.72 : 0.78
         let limiterHeadroom: Float = 0.98 - limiterKnee
         let useAntiAlias = step > 1.05
@@ -1491,7 +1581,7 @@ final class IosUdpAudioBridge {
             let stillActive = self.running && self.connection === activeConn
             self.stateLock.unlock()
             guard stillActive else { return }
-            if let data, let (seq, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
+            if let data, let rawFrame = self.cipher.decryptRawFrame(data) {
                 var reportFirst = false
                 self.stateLock.lock()
                 self.lastRxPacketAt = CFAbsoluteTimeGetCurrent()
@@ -1503,9 +1593,20 @@ final class IosUdpAudioBridge {
                 if reportFirst {
                     self.onFirstPacketReceived?()
                 }
-                self.jitterBuffer.push(seq: seq, pcm: pcm) { [weak self] in
-                    self?.cipher.concealFrame()
-                }
+                self.jitterBuffer.pushRaw(
+                    seq: rawFrame.sequence,
+                    flags: rawFrame.flags,
+                    payload: rawFrame.payload,
+                    decodeProvider: { [weak self] flags, payload in
+                        self?.cipher.decodeRawFrame(flags: flags, payload: payload)
+                    },
+                    fecProvider: { [weak self] flags, payload in
+                        self?.cipher.decodeFecFrame(flags: flags, payload: payload)
+                    },
+                    concealProvider: { [weak self] in
+                        self?.cipher.concealFrame()
+                    }
+                )
             }
             if error != nil {
                 self.audioQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in

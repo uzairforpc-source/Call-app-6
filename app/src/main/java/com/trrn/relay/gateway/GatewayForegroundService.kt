@@ -274,6 +274,8 @@ class GatewayForegroundService : Service() {
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
         audioBridge.onConcealFrame = { udpCipher?.concealFrame() }
+        audioBridge.onDecodeRawFrame = { flags, payload -> udpCipher?.decodeRawFrame(flags, payload) }
+        audioBridge.onDecodeFecFrame = { flags, payload -> udpCipher?.decodeFecFrame(flags, payload) }
         TelecomStateRegistry.onWaitingCallChanged = { wNum, wReqId ->
             if (hasCallClientConnected() && !androidLocalCallOnly) {
                 broadcastToCallClients(
@@ -1394,8 +1396,8 @@ class GatewayForegroundService : Service() {
                         if (!hasCallClientConnected() || androidLocalCallOnly || (!isCallBusy() && !startingCall)) {
                             continue
                         }
-                        val decoded = udpCipher?.decryptFrame(packet.data, packet.length, enforceReplay = true)
-                        if (decoded == null) {
+                        val rawFrame = udpCipher?.decryptRawFrame(packet.data, packet.length, enforceReplay = true)
+                        if (rawFrame == null) {
                             if (!decryptFailLogged) {
                                 decryptFailLogged = true
                                 appendLog("WARN: Received iPhone UDP voice packet that failed verification — make sure both Android and iPhone apps are updated to the same version.")
@@ -1405,7 +1407,7 @@ class GatewayForegroundService : Service() {
                         decryptFailLogged = false
                         // Update target ONLY after AES-GCM authentication succeeds
                         lastTerminalUdpAddress = InetSocketAddress(packet.address, packet.port)
-                        audioBridge.writeRemoteUplinkPcm(decoded.first, decoded.second)
+                        audioBridge.writeRemoteUplinkRawFrame(rawFrame.sequence, rawFrame.flags, rawFrame.payload)
                     }
                 }.onFailure { err ->
                     runCatching { sock?.close() }
@@ -2795,13 +2797,12 @@ class GatewayForegroundService : Service() {
                 }
                 "HOTSPOT_BAND" -> {
                     if (!isCallClient(conn)) return
-                    val band = env.hotspotBand ?: env.controlValue ?: "auto"
                     val reqId = env.requestId
                     serviceScope.launch(Dispatchers.IO) {
                         val mgr = smartNetworkManager
-                        mgr?.setPreferredHotspotBand(band)
-                        val activeBand = mgr?.getActiveHotspotBand() ?: band
-                        val msg = "Hotspot band set to ${if (band == "auto") "5 GHz preferred" else "$band GHz"} (active: $activeBand)."
+                        mgr?.setPreferredHotspotBand("2.4")
+                        val activeBand = mgr?.getActiveHotspotBand() ?: "2.4ghz"
+                        val msg = "Hotspot band locked to 2.4 GHz (active: $activeBand)."
                         appendLog(msg)
                         val snap = DeviceControlHelper.getState(this@GatewayForegroundService, statusMessage = msg)
                         lastBroadcastDeviceState = snap

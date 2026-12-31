@@ -35,10 +35,10 @@ class OpusCodec(
         return runCatching {
             OpusEncoder(sampleRateHz, channels, OpusApplication.OPUS_APPLICATION_VOIP).apply {
                 setBitrate(bitrateBps)
-                setComplexity(3)
+                setComplexity(5)
                 setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
                 setUseInbandFEC(true)
-                setPacketLossPercent(10)
+                setPacketLossPercent(15)
             }
         }.getOrNull().also { encoder = it }
     }
@@ -99,6 +99,31 @@ class OpusCodec(
     }
 
     /**
+     * Decodes the embedded in-band FEC frame from the next arriving Opus packet to recover
+     * a single missing 20 ms voice frame cleanly before falling back to blind PLC.
+     */
+    fun decodeFec(opusPacket: ByteArray): ByteArray {
+        if (opusPacket.isEmpty()) return ByteArray(0)
+        return synchronized(decLock) {
+            val dec = decoder ?: createDecoderLocked() ?: return@synchronized ByteArray(0)
+            try {
+                val decodedSamples = dec.decode(opusPacket, 0, opusPacket.size, decPcm, 0, frameSamples, true)
+                if (decodedSamples <= 0) return@synchronized ByteArray(0)
+                val totalShorts = decodedSamples * channels
+                val out = ByteArray(totalShorts * 2)
+                for (i in 0 until totalShorts) {
+                    val s = decPcm[i].toInt()
+                    out[i * 2] = (s and 0xFF).toByte()
+                    out[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+                }
+                out
+            } catch (_: Throwable) {
+                ByteArray(0)
+            }
+        }
+    }
+
+    /**
      * Runs native Opus Packet Loss Concealment (PLC) for one missing 20 ms frame.
      */
     fun decodeLossConcealment(): ByteArray {
@@ -139,7 +164,7 @@ class OpusCodec(
     }
 
     companion object {
-        const val DEFAULT_BITRATE_BPS = 16_000
+        const val DEFAULT_BITRATE_BPS = 24_000
         private const val MAX_PACKET_BYTES = 1275
         private const val MAX_DECODE_SAMPLES = 960 // up to 60 ms at 16 kHz
     }

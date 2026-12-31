@@ -558,7 +558,7 @@ struct AndroidWifiControlState: Sendable, Equatable {
 @available(iOS 18.0, *)
 struct AndroidWifiControlValueProvider: ControlValueProvider {
     var previewValue: AndroidWifiControlState {
-        AndroidWifiControlState(wifiEnabled: true, wifiSsid: "Home Wi-Fi", hotspotBand: "5 GHz")
+        AndroidWifiControlState(wifiEnabled: true, wifiSsid: "Home Wi-Fi", hotspotBand: "2.4 GHz")
     }
 
     func currentValue() async throws -> AndroidWifiControlState {

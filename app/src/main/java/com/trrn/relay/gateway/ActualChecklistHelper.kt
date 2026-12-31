@@ -324,7 +324,7 @@ object ActualChecklistHelper {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0)
             }
-            val vName = info.versionName ?: "3.0.3"
+            val vName = info.versionName ?: "3.0.4"
             val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
             } else {
@@ -332,7 +332,7 @@ object ActualChecklistHelper {
                 info.versionCode.toLong()
             }
             vName to vCode
-        }.getOrDefault("3.0.3" to 34L)
+        }.getOrDefault("3.0.4" to 35L)
     }
 
     data class ModuleSyncResult(
@@ -659,7 +659,7 @@ EOF
                     true to "Updated cleanly! No uninstall or reboot needed."
                 }
                 out.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) -> {
-                    false to "Signature mismatch from an older build. Uninstall once and install this v1.8.2 APK — all future builds use the permanent shared signing key."
+                    false to "Signature mismatch from an older build. Ensure the APK was signed with the repository's original shared signing key."
                 }
                 else -> {
                     false to "Update failed: ${out.ifBlank { "Root permission denied" }}"

@@ -253,18 +253,6 @@ struct AndroidWifiPickerSheet: View {
                     .tint(accentGreen)
                     .disabled(!isConnected)
 
-                    Toggle(isOn: Binding(
-                        get: { dev.mobileDataEnabled },
-                        set: { next in
-                            CallHaptics.controlTap()
-                            client.sendDeviceControl(action: "mobile_data", value: next ? "true" : "false")
-                        }
-                    )) {
-                        Label("Mobile Data Fallback", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                    .tint(accentGreen)
-                    .disabled(!isConnected)
-
                     if let currentSsid = dev.wifiSsid, !currentSsid.isEmpty {
                         HStack {
                             Label(currentSsid, systemImage: "checkmark.circle.fill")

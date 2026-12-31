@@ -1303,6 +1303,14 @@ final class ActorClient: ObservableObject {
         closeSocketOnly()
         audioBridge?.stop()
         audioBridge = nil
+        if let obs = controlCommandObserver {
+            NotificationCenter.default.removeObserver(obs)
+            controlCommandObserver = nil
+        }
+        if let obs = controlStateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            controlStateObserver = nil
+        }
     }
 
     func selectSimSlot(_ slot: Int) {
@@ -2656,6 +2664,9 @@ final class ActorClient: ObservableObject {
             }
             env = decoded
         } else {
+            guard outer.type == "HELLO" || outer.type == "AUTH_ERROR" || outer.type == "ERROR" else {
+                return
+            }
             env = outer
         }
         lastServerResponseAt = Date()
@@ -3898,6 +3909,7 @@ final class ActorClient: ObservableObject {
             await MainActor.run {
                 guard let self,
                       self.activeUssdRequestId == reqId,
+                      !self.cancelledUssdRequestIds.contains(reqId),
                       self.ussdSession?.status == "running" else { return }
                 self.activeUssdRequestId = nil
                 self.ussdSession = UssdSessionState(

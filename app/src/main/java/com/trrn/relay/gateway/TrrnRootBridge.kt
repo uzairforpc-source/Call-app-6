@@ -60,16 +60,13 @@ object TrrnRootBridge {
                 }
                 "setHotspot" -> {
                     val enable = args.getOrNull(1) == "1"
-                    val bandArg = args.getOrNull(2)?.lowercase() ?: "auto"
-                    handleSetHotspot(enable, bandArg)
+                    handleSetHotspot(enable, "2.4")
                 }
                 "setHotspotBand" -> {
-                    val bandArg = args.getOrNull(1)?.lowercase() ?: "auto"
-                    handleSetHotspotBand(bandArg)
+                    handleSetHotspotBand("2.4")
                 }
                 "switchHotspotBand" -> {
-                    val bandArg = args.getOrNull(1)?.lowercase() ?: "auto"
-                    handleSwitchHotspotBand(bandArg)
+                    handleSwitchHotspotBand("2.4")
                 }
                 "boostTxVolume" -> {
                     handleBoostTxVolume()
@@ -248,42 +245,14 @@ object TrrnRootBridge {
             runCatching {
                 builderCls.getMethod("setShutdownTimeoutMillis", Long::class.javaPrimitiveType).invoke(builder, -1L)
             }
-            // BAND_2GHZ = 1, BAND_5GHZ = 2, BAND_ANY = 3
-            when (bandArg.lowercase()) {
-                "5", "5g", "5ghz" -> {
-                    val setBandOk = runCatching {
-                        builderCls.getMethod("setBand", Int::class.javaPrimitiveType).invoke(builder, 2)
-                        true
-                    }.getOrDefault(false)
-                    if (!setBandOk) {
-                        runCatching {
-                            builderCls.getMethod("setBands", IntArray::class.java).invoke(builder, intArrayOf(2))
-                        }
-                    }
-                }
-                "2.4", "2g", "2ghz", "2.4ghz" -> {
-                    val setBandOk = runCatching {
-                        builderCls.getMethod("setBand", Int::class.javaPrimitiveType).invoke(builder, 1)
-                        true
-                    }.getOrDefault(false)
-                    if (!setBandOk) {
-                        runCatching {
-                            builderCls.getMethod("setBands", IntArray::class.java).invoke(builder, intArrayOf(1))
-                        }
-                    }
-                }
-                else -> {
-                    // Prefer 5 GHz with OS fallback to 2.4 GHz: BAND_ANY (1 | 2 = 3) works on single-AP devices;
-                    // fall back to dual-AP setBands([2, 1]) only on bridged-AP hardware.
-                    val anyOk = runCatching {
-                        builderCls.getMethod("setBand", Int::class.javaPrimitiveType).invoke(builder, 3)
-                        true
-                    }.getOrDefault(false)
-                    if (!anyOk) {
-                        runCatching {
-                            builderCls.getMethod("setBands", IntArray::class.java).invoke(builder, intArrayOf(2, 1))
-                        }
-                    }
+            // Locked permanently to BAND_2GHZ = 1 for reliable call audio and STA+AP concurrency
+            val setBandOk = runCatching {
+                builderCls.getMethod("setBand", Int::class.javaPrimitiveType).invoke(builder, 1)
+                true
+            }.getOrDefault(false)
+            if (!setBandOk) {
+                runCatching {
+                    builderCls.getMethod("setBands", IntArray::class.java).invoke(builder, intArrayOf(1))
                 }
             }
             val newCfg = builderCls.getMethod("build").invoke(builder)
@@ -310,7 +279,7 @@ object TrrnRootBridge {
         return handleSetHotspot(enable = true, bandArg = bandArg)
     }
 
-    private fun handleSetHotspot(enable: Boolean, bandArg: String = "auto"): Boolean {
+    private fun handleSetHotspot(enable: Boolean, bandArg: String = "2.4"): Boolean {
         val ctx = getSystemContext()
         val executor = java.util.concurrent.Executor { r -> r.run() }
 

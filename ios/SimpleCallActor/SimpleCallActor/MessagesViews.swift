@@ -538,6 +538,15 @@ struct IosMessagesView: View {
             requestUnlockLockedChats(initialThread: target)
             return
         }
+        if let target = openAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            openAddress = nil
+            if client.isThreadLocked(address: target) {
+                requestUnlockLockedChats(initialThread: target)
+            } else {
+                navPath = [target]
+            }
+            return
+        }
         if client.requestedCompose {
             let target = (client.requestedThreadAddress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             client.requestedCompose = false

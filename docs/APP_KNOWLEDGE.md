@@ -1,6 +1,6 @@
 # Simple Call — Full Application Knowledge & Engineering Guardrails
 
-This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.3` / Build `34`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
+This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.4` / Build `35`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
 
 ---
 
@@ -13,7 +13,8 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
    - `SignalingEnvelope` in Kotlin (`app/src/main/java/com/trrn/relay/protocol/TrrnProtocol.kt`) and Swift (`ios/SimpleCallActor/SimpleCallActor/Models.swift`) MUST keep **identical field names and types (132 fields)**.
 2. **Real-Time Voice Plane (UDP `:47804`)**
    - Directional AES-256-GCM encryption (`TR` magic `0x5452`) with a 64-packet sliding `ReplayWindow`.
-   - Codec: **Opus 16 kHz mono / 20 ms** (`flags = 0x05`) via `concentus` on Android and `SwiftOpus` (`Copus` + `OpusCtlHelper.c`) on iOS, with IMA-ADPCM (`0x03`) and raw PCM (`0x01`) fallbacks.
+   - Codec: **Opus 16 kHz mono / 20 ms at 24 kbps (complexity 5, in-band FEC enabled, 15% loss hint)** (`flags = 0x05`) via `concentus` on Android and `SwiftOpus` (`Copus` + `OpusCtlHelper.c`) on iOS, with IMA-ADPCM (`0x03`) and raw PCM (`0x01`) fallbacks.
+   - **Reorder-before-decode invariant**: Both Android (`GatewayAudioBridge.kt`) and iOS (`UdpAudioBridge.swift`) MUST reorder AES-GCM verified raw packets by sequence number *before* calling `decodeRawFrame`, recover single dropped Opus packets with `decodeFecFrame` (before blind PLC), and keep `UnfairLock` unheld during Opus decoding on iOS.
    - Audio routing & hardware muting on rooted Android live in `VirtualAudioRouter.kt` and native ALSA mixer helper `app/src/main/cpp/trrn_mixer.c` (`libtrrn_mixer.so`).
 3. **Screen Mirror & Fast Touch Plane (TCP `:47806`)**
    - `TS` v2 H.264 Annex-B hardware stream decoded off-MainActor via `H264MirrorDecoder.swift` (`VideoToolbox` + `AVSampleBufferDisplayLayer`) with JPEG v1 fallback and `<3 ms` `TCP_NODELAY` `DOWN/MOVE/UP/SWIPE/KEY` commands.
@@ -97,6 +98,12 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
 
 ## 6. Version History
 
+- **`v3.0.4` (Build `35`)** — Full deep audit and fixes:
+  - **Call audio dropout / missing words fixed (Android + iOS)**: Reorder raw encrypted-verified Opus packets strictly by sequence *before* decoding (`decryptRawFrame`/`decodeRawFrame`), enabled in-band FEC recovery (`decodeFec`/`decodeFecFrame`) on 1-packet gaps before falling back to PLC, raised Opus bitrate `16 -> 24 kbps`, loss hint `10 -> 15%`, Android complexity `3 -> 5`, widened adaptive jitter profiles for 2.4 GHz Wi-Fi (Android `minTrackBuf * 6`, `uplinkQueue(20)`, removed blocking `delay(10L)` cushion loop; iOS decoded outside `UnfairLock`, gap fill `1..4`), and softened iOS mic noise gate (`gateFloor` `0.80`/`0.85`).
+  - **Hotspot locked to 2.4 GHz always**: Removed `5 GHz` and `Auto (5→2.4)` options from `SettingsScreenView.swift`; locked `SmartNetworkManager.kt`, `TrrnRootBridge.kt`, `TrrnRootBridgeClient.kt`, `DeviceControlHelper.kt`, `GatewayForegroundService.kt`, `ActorClient+DeviceControls.swift`, `Models.swift`, and `AndroidControlWidgets.swift` to `2.4 GHz` (`BAND_2GHZ = 1`, `-b 2`). `hotspotBand` field stays in `SignalingEnvelope` to preserve 132-field parity.
+  - **Automatic internet sharing (removed "Mobile Data Fallback" toggle)**: Removed the toggle from `AndroidWifiPickerSheet` (`ControlView.swift`). `SmartNetworkManager.ensureInternetBridgeRules()` never toggles `mobile_data`: it shares `wlan0` when Wi-Fi is connected, shares non-IMS `rmnet*`/`ccmni*` strictly when Wi-Fi is disconnected AND Android mobile data is ON, and removes stale mobile NAT rules otherwise.
+  - **Contacts / Keypad Message button fix**: `IosMessagesView.applyPendingNavigation()` now checks and consumes `openAddress` on initial tab mount (previously only `.onChange(of: openAddress)` ran, which never fired on mount).
+  - **Security & reliability fixes**: Restricted unencrypted pre-handshake messages in `ActorClient.handleIncomingText` to `HELLO`/`AUTH_ERROR`/`ERROR`; removed `NotificationCenter` observer leak in `ActorClient.shutdown()`; added `cancelledUssdRequestIds` check to `sendUssdReply` timeout; capped consecutive `AudioTrack.write` errors in `GatewayAudioBridge.kt`; aligned `DeviceControlHelper` silent ringer verification (`zenAfter == 2 || zenAfter == 3`); bounded `tcpAuthFailures` and guarded `normToPx` against `NaN`/`Infinity` in `ScreenMirrorManager.kt`; bumped fallback/diagnostic version strings in `ActualChecklistHelper.kt` and `GatewayAudioBridge.kt`.
 - **`v3.0.3` (Build `34`)** — Restored the exact original `app/signing/trrn-debug.p12` (from `CallAppfinalest-` commit `e0bf656`, SHA-256 fingerprint `08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D`), added sync-safe `app/signing/trrn-debug.p12.b64` auto-restore in both Gradle and CI, pinned the SHA-256 fingerprint in `.github/workflows/android-apk.yml` so no APK can ever be built with the wrong key, and bumped all targets.
 - **`v3.0.2` (Build `33`)** — Fixed all confirmed audit bugs across `TrrnInCallService.kt`, `CallRecorder.kt`, `ContactsSmsHelper.kt`, `SmartNetworkManager.kt`, `DeviceControlHelper.kt`, `RootShell.kt`, `SmsReceiver.kt`, `ApkUpdateManager.kt`, `GatewayForegroundService.kt`, `CallKitManager.swift`, `BackgroundKeepAlive.swift`, and `OtpExtractor.swift`.
 - **`v3.0.1` (Build `32`)** — Temporary revert to Secrets-only signing while locating the original keystore.

@@ -466,7 +466,13 @@ class UdpAudioCipher(
         return if (written == ciphertextLen) packet else packet.copyOf(header.size + nonce.size + written)
     }
 
-    fun decryptFrame(packet: ByteArray, length: Int, enforceReplay: Boolean = true): Pair<Int, ByteArray>? {
+    data class RawAudioFrame(
+        val sequence: Int,
+        val flags: Int,
+        val payload: ByteArray
+    )
+
+    fun decryptRawFrame(packet: ByteArray, length: Int, enforceReplay: Boolean = true): RawAudioFrame? {
         if (length < TrrnConstants.UDP_HEADER_SIZE + TrrnConstants.GCM_NONCE_SIZE + 16) return null
         val buf = ByteBuffer.wrap(packet, 0, length)
         val magic = buf.short
@@ -483,7 +489,7 @@ class UdpAudioCipher(
         if ((flags and 0x01) == 0) {
             if (!allowPlaintextFallback) return null
             val raw = packet.copyOfRange(TrrnConstants.UDP_HEADER_SIZE, length)
-            return sequence to raw
+            return RawAudioFrame(sequence, flags, raw)
         }
 
         val nonceStart = TrrnConstants.UDP_HEADER_SIZE
@@ -502,14 +508,29 @@ class UdpAudioCipher(
         if (enforceReplay && !replayWindow.accept(sequence)) {
             return null
         }
+        return RawAudioFrame(sequence, flags, plain)
+    }
 
+    fun decodeRawFrame(flags: Int, payload: ByteArray): ByteArray? {
         val pcm = when {
-            (flags and 0x04) != 0 -> opusCodec.decode(plain)
-            (flags and 0x02) != 0 -> ImaAdpcmCodec.decode(plain, TrrnConstants.SAMPLES_PER_FRAME)
-            else -> plain
+            (flags and 0x01) == 0 -> payload
+            (flags and 0x04) != 0 -> opusCodec.decode(payload)
+            (flags and 0x02) != 0 -> ImaAdpcmCodec.decode(payload, TrrnConstants.SAMPLES_PER_FRAME)
+            else -> payload
         }
-        if (pcm.isEmpty()) return null
-        return sequence to pcm
+        return if (pcm.isEmpty()) null else pcm
+    }
+
+    fun decodeFecFrame(flags: Int, payload: ByteArray): ByteArray? {
+        if ((flags and 0x04) == 0) return null
+        val pcm = opusCodec.decodeFec(payload)
+        return if (pcm.isEmpty()) null else pcm
+    }
+
+    fun decryptFrame(packet: ByteArray, length: Int, enforceReplay: Boolean = true): Pair<Int, ByteArray>? {
+        val raw = decryptRawFrame(packet, length, enforceReplay) ?: return null
+        val pcm = decodeRawFrame(raw.flags, raw.payload) ?: return null
+        return raw.sequence to pcm
     }
 
     fun concealFrame(): ByteArray? {
