@@ -1736,6 +1736,12 @@ class GatewayForegroundService : Service() {
             }
         }
 
+        serviceScope.launch(Dispatchers.IO) {
+            apkUpdateManager.consumeLastInstallError()?.let { err ->
+                appendLog("Previous remote APK update failed: $err")
+            }
+        }
+
         serviceScope.launch {
             SmsEventBus.events.collect { sms ->
                 if (prefs.isNumberBlocked(sms.from)) {

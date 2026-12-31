@@ -106,7 +106,11 @@ object RootShell {
 
             while (System.currentTimeMillis() < deadline) {
                 if (r.ready()) {
-                    val line = r.readLine() ?: break
+                    val line = r.readLine()
+                    if (line == null) {
+                        resetShellLocked()
+                        break
+                    }
                     if (line.startsWith("$marker:")) {
                         exitCode = line.substringAfter("$marker:").trim().toIntOrNull() ?: 0
                         break

@@ -184,6 +184,7 @@ object ContactsSmsHelper {
 
     private const val ACTION_SMS_SENT = "com.trrn.relay.SMS_SENT"
     private const val ACTION_SMS_DELIVERED = "com.trrn.relay.SMS_DELIVERED"
+    private val smsRequestCodeSeq = java.util.concurrent.atomic.AtomicInteger(1000)
 
     @SuppressLint("MissingPermission")
     fun sendSms(
@@ -237,6 +238,10 @@ object ContactsSmsHelper {
                 val deliveredRemaining = java.util.concurrent.atomic.AtomicInteger(partCount)
                 val anySentFailed = java.util.concurrent.atomic.AtomicBoolean(false)
                 val firstSentError = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+                val anyDeliveredFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val firstDeliveredError = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+                val sentCleanupRef = java.util.concurrent.atomic.AtomicReference<Runnable?>()
+                val deliveredCleanupRef = java.util.concurrent.atomic.AtomicReference<Runnable?>()
 
                 val sentReceiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -245,6 +250,7 @@ object ContactsSmsHelper {
                             firstSentError.compareAndSet(null, resultCode)
                         }
                         if (sentRemaining.decrementAndGet() <= 0) {
+                            sentCleanupRef.get()?.let { cleanupHandler.removeCallbacks(it) }
                             runCatching { appCtx.unregisterReceiver(this) }
                             if (anySentFailed.get()) {
                                 onStatusUpdate(reqId, "failed", "Carrier error code ${firstSentError.get() ?: resultCode}")
@@ -256,18 +262,31 @@ object ContactsSmsHelper {
                 }
                 val deliveredReceiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
-                        if (resultCode == Activity.RESULT_OK && deliveredRemaining.decrementAndGet() <= 0) {
+                        if (resultCode != Activity.RESULT_OK) {
+                            anyDeliveredFailed.set(true)
+                            firstDeliveredError.compareAndSet(null, resultCode)
+                        }
+                        if (deliveredRemaining.decrementAndGet() <= 0) {
+                            deliveredCleanupRef.get()?.let { cleanupHandler.removeCallbacks(it) }
                             runCatching { appCtx.unregisterReceiver(this) }
-                            onStatusUpdate(reqId, "delivered", null)
+                            if (anyDeliveredFailed.get()) {
+                                onStatusUpdate(reqId, "failed", "Carrier delivery failed (code ${firstDeliveredError.get() ?: resultCode})")
+                            } else {
+                                onStatusUpdate(reqId, "delivered", null)
+                            }
                         }
                     }
                 }
+                val sentCleanup = Runnable { runCatching { appCtx.unregisterReceiver(sentReceiver) } }
+                val deliveredCleanup = Runnable { runCatching { appCtx.unregisterReceiver(deliveredReceiver) } }
+                sentCleanupRef.set(sentCleanup)
+                deliveredCleanupRef.set(deliveredCleanup)
                 ContextCompat.registerReceiver(appCtx, sentReceiver, IntentFilter(sentAction), ContextCompat.RECEIVER_NOT_EXPORTED)
                 ContextCompat.registerReceiver(appCtx, deliveredReceiver, IntentFilter(deliveredAction), ContextCompat.RECEIVER_NOT_EXPORTED)
 
                 // Always release dynamic receivers even if the carrier never returns delivery reports
-                cleanupHandler.postDelayed({ runCatching { appCtx.unregisterReceiver(sentReceiver) } }, 60_000L)
-                cleanupHandler.postDelayed({ runCatching { appCtx.unregisterReceiver(deliveredReceiver) } }, 180_000L)
+                cleanupHandler.postDelayed(sentCleanup, 60_000L)
+                cleanupHandler.postDelayed(deliveredCleanup, 180_000L)
 
                 if (parts.size > 1) {
                     val sentList = ArrayList<PendingIntent?>(parts.size)
@@ -275,13 +294,13 @@ object ContactsSmsHelper {
                     for (idx in parts.indices) {
                         val sIntent = Intent(sentAction).setPackage(appCtx.packageName).putExtra("part", idx)
                         val dIntent = Intent(deliveredAction).setPackage(appCtx.packageName).putExtra("part", idx)
-                        sentList.add(PendingIntent.getBroadcast(appCtx, reqId.hashCode() + idx * 2, sIntent, flags))
-                        deliveredList.add(PendingIntent.getBroadcast(appCtx, reqId.hashCode() + idx * 2 + 1, dIntent, flags))
+                        sentList.add(PendingIntent.getBroadcast(appCtx, smsRequestCodeSeq.getAndIncrement() and 0x7FFFFFFF, sIntent, flags))
+                        deliveredList.add(PendingIntent.getBroadcast(appCtx, smsRequestCodeSeq.getAndIncrement() and 0x7FFFFFFF, dIntent, flags))
                     }
                     smsManager.sendMultipartTextMessage(to, null, parts, sentList, deliveredList)
                 } else {
-                    sentIntent = PendingIntent.getBroadcast(appCtx, reqId.hashCode(), Intent(sentAction).setPackage(appCtx.packageName), flags)
-                    deliveredIntent = PendingIntent.getBroadcast(appCtx, reqId.hashCode() + 1, Intent(deliveredAction).setPackage(appCtx.packageName), flags)
+                    sentIntent = PendingIntent.getBroadcast(appCtx, smsRequestCodeSeq.getAndIncrement() and 0x7FFFFFFF, Intent(sentAction).setPackage(appCtx.packageName), flags)
+                    deliveredIntent = PendingIntent.getBroadcast(appCtx, smsRequestCodeSeq.getAndIncrement() and 0x7FFFFFFF, Intent(deliveredAction).setPackage(appCtx.packageName), flags)
                     smsManager.sendTextMessage(to, null, body, sentIntent, deliveredIntent)
                 }
             } else {

@@ -312,8 +312,19 @@ object TelecomStateRegistry {
             return
         }
 
-        activeCall?.let { old ->
-            callbackRef?.let { cb -> runCatching { old.unregisterCallback(cb) } }
+        // Preserve existing live call in heldCall if a second non-ringing call attaches
+        if (isExistingLive && existingActive != null && incomingState != Call.STATE_RINGING) {
+            if (heldCall == null) {
+                heldCall = existingActive
+                heldCallbackRef = callbackRef
+            } else {
+                callbackRef?.let { cb -> runCatching { existingActive.unregisterCallback(cb) } }
+            }
+            callbackRef = null
+        } else {
+            activeCall?.let { old ->
+                callbackRef?.let { cb -> runCatching { old.unregisterCallback(cb) } }
+            }
         }
         activeCall = call
         _isOnHold.value = (incomingState == Call.STATE_HOLDING)
@@ -424,6 +435,25 @@ object TelecomStateRegistry {
                 updateFromAndroidState(resume.details?.state ?: Call.STATE_ACTIVE)
                 return
             }
+            val pendingWaiting = waitingCall
+            if (pendingWaiting != null) {
+                waitingCallbackRef?.let { cb -> runCatching { pendingWaiting.unregisterCallback(cb) } }
+                waitingCallbackRef = null
+                waitingCall = null
+                val promotedReqId = _waitingRequestId.value
+                _waitingNumber.value = null
+                _waitingRequestId.value = null
+                onWaitingCallChanged?.invoke(null, null)
+                activeCall = pendingWaiting
+                val cb = createActiveCallCallback()
+                callbackRef = cb
+                pendingWaiting.registerCallback(cb)
+                val num = pendingWaiting.details?.handle?.schemeSpecificPart
+                if (!num.isNullOrBlank()) _activeNumber.value = num
+                _activeRequestId.value = promotedReqId ?: java.util.UUID.randomUUID().toString()
+                updateFromAndroidState(pendingWaiting.details?.state ?: Call.STATE_RINGING)
+                return
+            }
             _callState.value = CallState.ENDED
             _activeRequestId.value = null
         }
@@ -445,23 +475,34 @@ object TelecomStateRegistry {
         pendingHangupBeforeAttach = false
         runOnMain {
             var acted = false
-            val allCalls = buildList {
-                activeCall?.let { add(it) }
-                activeService?.calls?.forEach { if (!contains(it)) add(it) }
-            }
-            for (call in allCalls) {
-                val ok = runCatching {
-                    if (call.details?.state == Call.STATE_RINGING) {
-                        call.reject(false, null)
-                    } else {
-                        call.disconnect()
-                    }
+            val target = activeCall?.takeIf { it.details?.state == Call.STATE_RINGING }
+                ?: activeService?.calls?.firstOrNull {
+                    it !== heldCall && it !== waitingCall && it.details?.state == Call.STATE_RINGING
+                }
+            if (target != null) {
+                acted = runCatching {
+                    target.reject(false, null)
                     true
                 }.getOrDefault(false)
-                if (ok) acted = true
+            } else if (heldCall == null && waitingCall == null) {
+                val fallbackCalls = buildList {
+                    activeCall?.let { add(it) }
+                    activeService?.calls?.forEach { if (!contains(it)) add(it) }
+                }
+                for (call in fallbackCalls) {
+                    val ok = runCatching {
+                        if (call.details?.state == Call.STATE_RINGING) {
+                            call.reject(false, null)
+                        } else {
+                            call.disconnect()
+                        }
+                        true
+                    }.getOrDefault(false)
+                    if (ok) acted = true
+                }
             }
 
-            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (context != null && heldCall == null && waitingCall == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     val tm = context.getSystemService(TelecomManager::class.java)
                     @Suppress("DEPRECATION")
@@ -469,12 +510,14 @@ object TelecomStateRegistry {
                 }
             }
 
-            if (context != null && !acted) {
+            if (context != null && !acted && heldCall == null && waitingCall == null) {
                 scheduleRootEndCallIfStillInCall(context)
             }
         }
-        _callState.value = CallState.ENDED
-        _activeRequestId.value = null
+        if (heldCall == null && waitingCall == null) {
+            _callState.value = CallState.ENDED
+            _activeRequestId.value = null
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -486,13 +529,20 @@ object TelecomStateRegistry {
         // Only arm early-cancel if there is no live call attached yet (outgoing dial racing with hangup)
         pendingHangupBeforeAttach = (activeCall == null)
 
+        val hasSecondaryCalls = (heldCall != null || waitingCall != null)
         runOnMain {
             var anyDisconnected = false
-            val allCalls = buildList {
-                activeCall?.let { add(it) }
-                activeService?.calls?.forEach { if (!contains(it)) add(it) }
+            val targetCalls = if (hasSecondaryCalls && activeCall != null) {
+                listOfNotNull(activeCall)
+            } else {
+                buildList {
+                    activeCall?.let { add(it) }
+                    activeService?.calls?.forEach {
+                        if (!contains(it) && it !== heldCall && it !== waitingCall) add(it)
+                    }
+                }
             }
-            for (call in allCalls) {
+            for (call in targetCalls) {
                 val ok = runCatching {
                     if (call.details?.state == Call.STATE_RINGING) {
                         call.reject(false, null)
@@ -504,8 +554,8 @@ object TelecomStateRegistry {
                 if (ok) anyDisconnected = true
             }
 
-            // Always try TelecomManager.endCall() as a backup in case InCallService didn't own the call yet
-            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Only invoke global TelecomManager.endCall() / root keyevent 6 when no held/waiting call must survive
+            if (!hasSecondaryCalls && context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     val tm = context.getSystemService(TelecomManager::class.java)
                     if (!anyDisconnected || tm?.isInCall == true) {
@@ -515,13 +565,15 @@ object TelecomStateRegistry {
                 }
             }
 
-            if (context != null) {
+            if (!hasSecondaryCalls && context != null) {
                 scheduleRootEndCallIfStillInCall(context)
             }
         }
 
-        _callState.value = CallState.ENDED
-        _activeRequestId.value = null
+        if (!hasSecondaryCalls) {
+            _callState.value = CallState.ENDED
+            _activeRequestId.value = null
+        }
     }
 
     @SuppressLint("MissingPermission")

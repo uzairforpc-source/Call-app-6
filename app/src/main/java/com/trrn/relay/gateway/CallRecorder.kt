@@ -26,7 +26,8 @@ class CallRecorder(private val context: Context) {
     private var startedAtMs: Long = 0L
     private var dataBytesWritten: Long = 0L
     private var output: RandomAccessFile? = null
-    private var latestUplinkFrame: ByteArray? = null
+    private val uplinkQueue = ArrayDeque<ByteArray>()
+    private val maxUplinkQueueFrames = 25 // ~500 ms cap at 20 ms/frame
     private val lock = Any()
 
     fun isRecording(): Boolean = recording.get()
@@ -47,7 +48,7 @@ class CallRecorder(private val context: Context) {
                 currentDirection = direction
                 startedAtMs = System.currentTimeMillis()
                 dataBytesWritten = 0L
-                latestUplinkFrame = null
+                uplinkQueue.clear()
                 output = raf
                 recording.set(true)
                 writeMeta(id, currentNumber, currentDirection, startedAtMs)
@@ -59,7 +60,10 @@ class CallRecorder(private val context: Context) {
     fun onUplinkFrame(pcmFrame: ByteArray) {
         if (!recording.get()) return
         synchronized(lock) {
-            latestUplinkFrame = pcmFrame.copyOf()
+            if (uplinkQueue.size >= maxUplinkQueueFrames) {
+                uplinkQueue.removeFirst()
+            }
+            uplinkQueue.addLast(pcmFrame.copyOf())
         }
     }
 
@@ -67,8 +71,7 @@ class CallRecorder(private val context: Context) {
         if (!recording.get()) return
         synchronized(lock) {
             val raf = output ?: return
-            val uplink = latestUplinkFrame
-            latestUplinkFrame = null
+            val uplink = if (uplinkQueue.isNotEmpty()) uplinkQueue.removeFirst() else null
             val mixed = mixFrames(pcmFrame, uplink)
             runCatching {
                 raf.write(mixed)
@@ -90,7 +93,7 @@ class CallRecorder(private val context: Context) {
             val dataSize = dataBytesWritten
             currentFile = null
             currentId = null
-            latestUplinkFrame = null
+            uplinkQueue.clear()
 
             runCatching {
                 if (raf != null) {

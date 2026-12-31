@@ -171,7 +171,7 @@ class SmartNetworkManager(
                 val trimmed = line.trim()
                 if (trimmed.isEmpty() || trimmed.startsWith("BSSID") || trimmed.startsWith("-----")) continue
                 // Format: BSSID   Frequency   RSSI   Age(sec)   SSID   Flags
-                val m = Regex("""^([0-9a-fA-F:]{17})\s+(\d+)\s+(-?\d+)\s+[\d.]+\s+(.*?)\s*(\[.*)?$""").find(trimmed)
+                val m = Regex("""^([0-9a-fA-F:]{17})\s+(\d+)\s+(-?\d+)\s+[\d.]+\s+(.*?)(?:\s+(\[(?:[^\]]*)\].*))?$""").find(trimmed)
                 if (m != null) {
                     val freq = m.groupValues[2].toIntOrNull() ?: 0
                     val rssi = m.groupValues[3].toIntOrNull() ?: -100
@@ -241,8 +241,12 @@ class SmartNetworkManager(
             } else {
                 "cmd wifi connect-network $safeSsid $sec ${shQuote(cleanPass)} 2>&1"
             }
-            val out = runSu(cmd)
-            !out.contains("error", true) && !out.contains("failed", true) && !out.contains("usage", true)
+            val res = RootShell.exec(cmd, timeoutMs = 8_000L)
+            val trimmedOut = res.output.trim()
+            res.ok &&
+                !trimmedOut.startsWith("error", ignoreCase = true) &&
+                !trimmedOut.startsWith("usage:", ignoreCase = true) &&
+                !trimmedOut.contains("failed to connect", ignoreCase = true)
         } else {
             forceConnectSavedOrOpenWifiViaRoot(cleanSsid)
         }
@@ -865,10 +869,14 @@ class SmartNetworkManager(
     private fun forceConnectSavedOrOpenWifiViaRoot(ssid: String): Boolean {
         val safeSsid = shQuote(ssid)
         val listOut = runSu("cmd wifi list-networks 2>/dev/null")
-        val tokenRegex = Regex("(?i)(?:^|\\s|\")" + Regex.escape(ssid) + "(?:\\s|\"|$)")
-        val netId = listOut.lines().firstOrNull { line ->
-            tokenRegex.containsMatchIn(line)
-        }?.trim()?.split(Regex("\\s+"))?.firstOrNull()?.takeIf { it.all(Char::isDigit) }
+        val netId = listOut.lines().firstNotNullOfOrNull { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("Network Id", ignoreCase = true)) return@firstNotNullOfOrNull null
+            val parts = trimmed.split(Regex("\\s{2,}|\\t"))
+            val idCol = parts.getOrNull(0)?.trim()?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            val ssidCol = parts.getOrNull(1)?.trim()?.removeSurrounding("\"")
+            if (idCol != null && ssidCol != null && ssidCol.equals(ssid, ignoreCase = true)) idCol else null
+        }
 
         if (netId != null) {
             val out = runSu(

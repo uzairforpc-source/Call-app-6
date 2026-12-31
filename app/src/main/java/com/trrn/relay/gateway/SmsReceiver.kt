@@ -17,7 +17,7 @@ data class InboundSmsEvent(
 )
 
 object SmsEventBus {
-    private val _events = MutableSharedFlow<InboundSmsEvent>(extraBufferCapacity = 32)
+    private val _events = MutableSharedFlow<InboundSmsEvent>(replay = 8, extraBufferCapacity = 32)
     val events = _events.asSharedFlow()
 
     private val dedupeCache = SmsDedupeCache(maxEntries = 64, windowMs = 6_000L)

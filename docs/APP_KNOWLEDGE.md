@@ -1,6 +1,6 @@
 # Simple Call — Full Application Knowledge & Engineering Guardrails
 
-This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.0` / Build `31`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
+This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.3` / Build `34`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
 
 ---
 
@@ -63,9 +63,41 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
    - `AudioPlaybackIntent` and `WidgetConfigurationIntent` require **`@available(iOS 17.0, *)`** (never `@available(iOS 16.0, *)`).
    - All `ControlWidget`, `ControlValueProvider`, `SetValueIntent`, and `OpenAndroidWifiPickerIntent` declarations require **`#if compiler(>=6.0)` + `@available(iOS 18.0, *)`**.
    - Any call to `ToggleAndroidControlIntent` inside widgets must stay inside `if #available(iOS 17.0, *)` or `@available(iOS 17.0, *)`.
-3. **Android Instant Signing (Private Repo)**:
-   - `app/signing/trrn-debug.p12` and `app/signing/signing.properties` are bundled in this private repository (un-ignored via `!app/signing/trrn-debug.p12` in `.gitignore`) so GitHub Actions and local Gradle builds sign Release & Debug APKs immediately without configuring GitHub Secrets.
-   - If `TRRN_KEYSTORE_BASE64`, `TRRN_KEYSTORE_PASSWORD`, `TRRN_KEY_ALIAS`, and `TRRN_KEY_PASSWORD` are all set in GitHub Actions Secrets, CI automatically uses them instead.
-   - Keep using the same committed `trrn-debug.p12` across pushes so future APK updates install cleanly in-place without uninstalling.
-4. **No Web Preview**:
+3. **Permanent Android Signing Key (`trrn-debug.p12` + `.p12.b64` — CRITICAL)**:
+   - The **only** way to update the Android app is remotely through the iPhone app (`pm install -r -d -g`). Manual uninstall/reinstall on the Android device is NOT possible.
+   - **Exact Original Keystore** (fetched from `https://github.com/uzairforpc-source/CallAppfinalest-` commit `e0bf656`, Git blob `e9a8f5b98b3611269c30b18e55f5926931bbdcb8`):
+     - Path: `app/signing/trrn-debug.p12` (2,706 bytes, un-ignored via `!app/signing/trrn-debug.p12` in `.gitignore`)
+     - Sync-safe ASCII backup: `app/signing/trrn-debug.p12.b64` (3,657 bytes — survives AI Studio restarts/syncs that strip binary `*.p12` files)
+     - File SHA-256: `602e8e787bd6ce132062f9c97a8ceccfc403b8789ad23428c84e02cce9f027aa`
+     - Certificate Subject/Issuer: `CN = Simple Call Debug, O = SimpleCall, C = US` (valid `Dec 19 2026` – `Dec 11 2056`)
+     - Certificate SHA-256 Fingerprint: `08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D`
+     - StoreType: `PKCS12`, Alias: `androiddebugkey`, Store/Key Password: `android`
+   - **Zero GitHub Secrets Required**: Both `app/build.gradle.kts` and `.github/workflows/android-apk.yml` use `app/signing/trrn-debug.p12` directly and automatically decode `app/signing/trrn-debug.p12.b64` if the binary `.p12` is missing.
+   - **CI Fingerprint Pin**: `.github/workflows/android-apk.yml` fails immediately if the keystore's SHA-256 fingerprint does not match `08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D`. **NEVER** replace or regenerate this keystore.
+4. **Always Bump Version on Every Update**:
+   - Every push/update MUST increment the version across all targets so the latest build can always be verified and updated cleanly:
+     - `app/build.gradle.kts` (`versionCode` + `versionName`)
+     - `app/src/main/java/com/trrn/relay/gateway/ActualChecklistHelper.kt` (`readAppVersion` fallback)
+     - `magisk/module.prop` (`version` + `versionCode`)
+     - `ios/SimpleCallActor/project.yml` (`MARKETING_VERSION` + `CURRENT_PROJECT_VERSION`)
+     - `ios/SimpleCallActor/SimpleCallActor/Info.plist` (`CFBundleShortVersionString` + `CFBundleVersion`)
+     - `ios/SimpleCallActor/MessagesWidget/Info.plist` (`CFBundleShortVersionString` + `CFBundleVersion`)
+     - `ios/SimpleCallActor/SimpleCallActor/SettingsScreenView.swift` (displayed version strings)
+5. **No Web Preview**:
    - The root Vite/React files are a minimal host shell only; do not add web preview UI.
+
+---
+
+## 5. Known Notes & Signing Caveats
+
+- **iOS entitlements (`SimpleCallActor.entitlements`)**: `com.apple.developer.networking.HotspotConfiguration` builds cleanly in Xcode and is required for paid/enterprise auto-join, though free Apple ID / SideStore signing may strip it.
+- **Root shell serialization (`RootShell.kt`)**: Commands intentionally serialize on the single persistent `su` session so stdout/stderr markers never interleave across the shared pipe; EOF now triggers an immediate shell reset so stale pipes recover cleanly.
+
+---
+
+## 6. Version History
+
+- **`v3.0.3` (Build `34`)** — Restored the exact original `app/signing/trrn-debug.p12` (from `CallAppfinalest-` commit `e0bf656`, SHA-256 fingerprint `08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D`), added sync-safe `app/signing/trrn-debug.p12.b64` auto-restore in both Gradle and CI, pinned the SHA-256 fingerprint in `.github/workflows/android-apk.yml` so no APK can ever be built with the wrong key, and bumped all targets.
+- **`v3.0.2` (Build `33`)** — Fixed all confirmed audit bugs across `TrrnInCallService.kt`, `CallRecorder.kt`, `ContactsSmsHelper.kt`, `SmartNetworkManager.kt`, `DeviceControlHelper.kt`, `RootShell.kt`, `SmsReceiver.kt`, `ApkUpdateManager.kt`, `GatewayForegroundService.kt`, `CallKitManager.swift`, `BackgroundKeepAlive.swift`, and `OtpExtractor.swift`.
+- **`v3.0.1` (Build `32`)** — Temporary revert to Secrets-only signing while locating the original keystore.
+- **`v3.0.0` (Build `31`)** — `SIG_ENC v1` encrypted signaling, directional AES-256-GCM Opus audio, modularized iOS views/extensions & Android gateway helpers, exact WhatsApp-for-Android HD WebP emoji sheet, iOS 18 Control Center controls (`APP_EXTENSION` + `@available(iOS 17.0, *)` fixes).

@@ -55,19 +55,30 @@ data class DeviceControlSnapshot(
 object DeviceControlHelper {
     private val torchEnabled = AtomicBoolean(false)
     private val torchCallbackRegistered = AtomicBoolean(false)
+    private val torchCallbackLock = Any()
     @Volatile private var cachedTorchCameraId: String? = null
+    @Volatile private var lastHotspotDumpCheckMs: Long = 0L
+    @Volatile private var lastHotspotDumpResult: Boolean = false
+    private const val HOTSPOT_DUMP_CACHE_MS: Long = 5_000L
 
     private fun ensureTorchCallback(context: Context) {
-        if (!torchCallbackRegistered.compareAndSet(false, true)) return
-        runCatching {
-            val cm = context.getSystemService(CameraManager::class.java) ?: return
-            cm.registerTorchCallback(object : CameraManager.TorchCallback() {
-                override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-                    if (cachedTorchCameraId == null || cachedTorchCameraId == cameraId) {
-                        torchEnabled.set(enabled)
+        if (torchCallbackRegistered.get()) return
+        synchronized(torchCallbackLock) {
+            if (torchCallbackRegistered.get()) return
+            val registered = runCatching {
+                val cm = context.getSystemService(CameraManager::class.java) ?: return@runCatching false
+                cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                        if (cachedTorchCameraId == null || cachedTorchCameraId == cameraId) {
+                            torchEnabled.set(enabled)
+                        }
                     }
-                }
-            }, Handler(Looper.getMainLooper()))
+                }, Handler(Looper.getMainLooper()))
+                true
+            }.getOrDefault(false)
+            if (registered) {
+                torchCallbackRegistered.set(true)
+            }
         }
     }
 
@@ -131,7 +142,7 @@ object DeviceControlHelper {
         val ringer = when (am?.ringerMode) {
             AudioManager.RINGER_MODE_SILENT -> "silent"
             AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
-            else -> if (zenMode > 0) "silent" else "normal"
+            else -> if (zenMode == 2 || zenMode == 3) "silent" else "normal"
         }
 
         // Screen interactive state
@@ -182,6 +193,7 @@ object DeviceControlHelper {
             "data_sim" -> executeDataSimSwitch(appCtx, (value?.toIntOrNull() ?: 0).coerceIn(0, 1))
             "hotspot" -> {
                 toggleHotspot(appCtx, boolVal)
+                lastHotspotDumpCheckMs = 0L
                 Thread.sleep(500L)
                 val verified = resolveHotspotEnabled(appCtx.getSystemService(WifiManager::class.java))
                 if (verified == boolVal) {
@@ -562,8 +574,15 @@ object DeviceControlHelper {
         }.getOrNull()
         if (viaState == true) return true
 
+        val now = System.currentTimeMillis()
+        if (now - lastHotspotDumpCheckMs < HOTSPOT_DUMP_CACHE_MS) {
+            return lastHotspotDumpResult
+        }
         val out = runRootOutput("dumpsys wifi | grep -m 1 -E 'SoftApManager|curState=Started|mSoftApState' || true")
-        return out.contains("Started", ignoreCase = true) || out.contains("ENABLED", ignoreCase = true)
+        val active = out.contains("Started", ignoreCase = true) || out.contains("ENABLED", ignoreCase = true)
+        lastHotspotDumpResult = active
+        lastHotspotDumpCheckMs = now
+        return active
     }
 
     private fun toggleHotspot(context: Context, enable: Boolean): Boolean {

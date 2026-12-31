@@ -18,7 +18,7 @@ This document tracks the phased, behavior-preserving split of Simple Call's larg
 
 ## Signing Keystore
 
-`app/signing/trrn-debug.p12` and `app/signing/signing.properties` are bundled in this private repository so Android APK builds sign immediately with zero GitHub Secret setup. If all four GitHub Secrets (`TRRN_KEYSTORE_BASE64`, `TRRN_KEYSTORE_PASSWORD`, `TRRN_KEY_ALIAS`, `TRRN_KEY_PASSWORD`) are configured, CI uses them as an override.
+Android APK builds sign automatically with the exact original `app/signing/trrn-debug.p12` (alias `androiddebugkey`, password `android`, SHA-256 fingerprint `08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D`), backed up in sync-safe base64 text at `app/signing/trrn-debug.p12.b64`. Both Gradle and CI automatically decode the `.b64` copy if the binary `.p12` is missing, and CI pins the exact SHA-256 fingerprint so remote in-place updates from the iPhone app never break.
 
 ---
 

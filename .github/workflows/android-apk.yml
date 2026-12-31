@@ -34,50 +34,25 @@ jobs:
             app/src/main/cpp/trrn_mixer.c \
             -o app/src/main/jniLibs/armeabi-v7a/libtrrn_mixer.so
           ls -la app/src/main/jniLibs/*/libtrrn_mixer.so
-      - name: Configure Android signing keystore
-        env:
-          TRRN_KEYSTORE_BASE64: ${{ secrets.TRRN_KEYSTORE_BASE64 }}
-          TRRN_KEYSTORE_PASSWORD: ${{ secrets.TRRN_KEYSTORE_PASSWORD }}
-          TRRN_KEY_ALIAS: ${{ secrets.TRRN_KEY_ALIAS }}
-          TRRN_KEY_PASSWORD: ${{ secrets.TRRN_KEY_PASSWORD }}
+      - name: Verify permanent signing keystore
         run: |
           set -euo pipefail
-          if [ -n "$TRRN_KEYSTORE_BASE64" ] && [ -n "$TRRN_KEYSTORE_PASSWORD" ] && [ -n "$TRRN_KEY_ALIAS" ] && [ -n "$TRRN_KEY_PASSWORD" ]; then
-            KS_PATH="$RUNNER_TEMP/trrn-signing.p12"
-            echo "$TRRN_KEYSTORE_BASE64" | tr -d ' \n\r' | base64 -d > "$KS_PATH"
-            if [ ! -s "$KS_PATH" ]; then
-              echo "::error::Decoded TRRN_KEYSTORE_BASE64 produced an empty file. Check the secret value."
-              exit 1
-            fi
-            STORE_PASS="$TRRN_KEYSTORE_PASSWORD"
-            KEY_ALIAS="$TRRN_KEY_ALIAS"
-            KEY_PASS="$TRRN_KEY_PASSWORD"
-            echo "Using signing keystore from GitHub Actions Secrets."
-          elif [ -f "app/signing/trrn-debug.p12" ] && [ -f "app/signing/signing.properties" ]; then
-            KS_PATH="$GITHUB_WORKSPACE/app/signing/trrn-debug.p12"
-            STORE_PASS="$(grep '^storePassword=' app/signing/signing.properties | cut -d= -f2- | tr -d '\r')"
-            KEY_ALIAS="$(grep '^keyAlias=' app/signing/signing.properties | cut -d= -f2- | tr -d '\r')"
-            KEY_PASS="$(grep '^keyPassword=' app/signing/signing.properties | cut -d= -f2- | tr -d '\r')"
-            echo "TRRN_KEYSTORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
-            echo "TRRN_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "TRRN_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
-            echo "Using bundled private-repo signing keystore (app/signing/trrn-debug.p12)."
-          else
-            echo "::error::No Android signing keystore found in GitHub Secrets or app/signing/trrn-debug.p12."
+          mkdir -p app/signing
+          if [ ! -f app/signing/trrn-debug.p12 ] && [ -f app/signing/trrn-debug.p12.b64 ]; then
+            echo "Restoring app/signing/trrn-debug.p12 from sync-safe base64 copy..."
+            tr -d ' \n\r' < app/signing/trrn-debug.p12.b64 | base64 -d > app/signing/trrn-debug.p12
+          fi
+          test -s app/signing/trrn-debug.p12
+          KEYTOOL_OUT="$(keytool -list -storetype PKCS12 -keystore app/signing/trrn-debug.p12 -storepass android -alias androiddebugkey)"
+          echo "$KEYTOOL_OUT" | grep -E "Alias|SHA256|SHA-256|Entry" || true
+          EXPECTED_FP="08:25:6F:CD:95:63:3D:71:63:45:82:64:DF:09:E2:A2:2D:80:47:9D:3B:4A:23:C3:4A:C8:80:85:FA:2D:E5:6D"
+          if ! echo "$KEYTOOL_OUT" | grep -qi "$EXPECTED_FP"; then
+            echo "::error::Signing keystore SHA-256 fingerprint does not match the original Simple Call key ($EXPECTED_FP)!"
             exit 1
           fi
-          KEYTOOL_OUT="$(keytool -list -storetype PKCS12 -keystore "$KS_PATH" \
-            -storepass "$STORE_PASS" \
-            -alias "$KEY_ALIAS")"
-          echo "$KEYTOOL_OUT" | grep -E "Alias|SHA256|SHA-256|Entry" || true
-          echo "TRRN_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
       - name: Run Android unit tests
         run: gradle testDebugUnitTest
       - name: Build Release APK
-        env:
-          TRRN_KEYSTORE_PASSWORD: ${{ secrets.TRRN_KEYSTORE_PASSWORD }}
-          TRRN_KEY_ALIAS: ${{ secrets.TRRN_KEY_ALIAS }}
-          TRRN_KEY_PASSWORD: ${{ secrets.TRRN_KEY_PASSWORD }}
         run: gradle assembleRelease
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7

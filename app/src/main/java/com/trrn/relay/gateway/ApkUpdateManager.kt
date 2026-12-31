@@ -255,6 +255,26 @@ class ApkUpdateManager(private val context: Context) {
         }
     }
 
+    /**
+     * Reads and clears the detached root `pm install` log if a previous remote update failed.
+     * Returns a short error summary on failure, or null when no failure is recorded.
+     */
+    fun consumeLastInstallError(): String? {
+        if (!RootShell.hasRoot()) return null
+        val res = RootShell.exec(
+            "if [ -s \"$REMOTE_INSTALL_LOG\" ]; then cat \"$REMOTE_INSTALL_LOG\"; rm -f \"$REMOTE_INSTALL_LOG\"; fi",
+            timeoutMs = 4_000L
+        )
+        val text = res.output.trim()
+        if (text.isEmpty() || text.contains("Success", ignoreCase = true)) return null
+        return text.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(3)
+            .joinToString(" | ")
+            .take(280)
+    }
+
     fun cancel() {
         synchronized(lock) {
             cleanupInternal()

@@ -14,44 +14,39 @@ android {
         applicationId = "com.trrn.relay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
-        versionName = "3.0.0"
+        versionCode = 34
+        versionName = "3.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val signingProps = java.util.Properties().apply {
-        val propsFile = file("signing/signing.properties")
-        if (propsFile.exists()) {
-            propsFile.inputStream().use { load(it) }
-        }
+    val envKeystorePath = System.getenv("TRRN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val primaryKeystoreFile = file(envKeystorePath ?: "signing/trrn-debug.p12")
+    val b64KeystoreFile = file("signing/trrn-debug.p12.b64")
+    val sharedKeystoreFile = if (primaryKeystoreFile.exists()) {
+        primaryKeystoreFile
+    } else if (b64KeystoreFile.exists()) {
+        val decodedFile = layout.buildDirectory.file("signing/trrn-debug.p12").get().asFile
+        decodedFile.parentFile?.mkdirs()
+        val cleanB64 = b64KeystoreFile.readText(Charsets.UTF_8).replace(Regex("\\s+"), "")
+        decodedFile.writeBytes(java.util.Base64.getDecoder().decode(cleanB64))
+        decodedFile
+    } else {
+        primaryKeystoreFile
     }
-    val sharedKeystoreFile = System.getenv("TRRN_KEYSTORE_PATH")
-        ?.takeIf { it.isNotBlank() }
-        ?.let { file(it) }
-        ?.takeIf { it.exists() }
-        ?: signingProps.getProperty("storeFile")
-            ?.takeIf { it.isNotBlank() }
-            ?.let { file("signing/$it") }
-            ?.takeIf { it.exists() }
-        ?: file("signing/trrn-debug.p12").takeIf { it.exists() }
     val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")
         ?.takeIf { it.isNotBlank() }
-        ?: signingProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+        ?: "android"
     val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")
         ?.takeIf { it.isNotBlank() }
-        ?: signingProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+        ?: "androiddebugkey"
     val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")
         ?.takeIf { it.isNotBlank() }
-        ?: signingProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
-    val hasSharedSigning = sharedKeystoreFile != null &&
-        sharedStorePassword != null &&
-        sharedKeyAlias != null &&
-        sharedKeyPassword != null
+        ?: "android"
 
     signingConfigs {
         getByName("debug") {
-            if (hasSharedSigning) {
+            if (sharedKeystoreFile.exists()) {
                 storeFile = sharedKeystoreFile
                 storeType = "PKCS12"
                 storePassword = sharedStorePassword
@@ -62,7 +57,7 @@ android {
             enableV2Signing = true
         }
         create("shared") {
-            if (hasSharedSigning) {
+            if (sharedKeystoreFile.exists()) {
                 storeFile = sharedKeystoreFile
                 storeType = "PKCS12"
                 storePassword = sharedStorePassword
@@ -77,9 +72,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (hasSharedSigning) {
-                signingConfig = signingConfigs.getByName("shared")
-            }
+            signingConfig = signingConfigs.getByName("shared")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

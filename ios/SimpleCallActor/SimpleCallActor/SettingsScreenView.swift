@@ -607,7 +607,7 @@ struct IosSettingsView: View {
                         HStack {
                             Label("App Info & Diagnostics", systemImage: "info.circle.fill")
                             Spacer()
-                            Text("v3.0.0")
+                            Text("v3.0.3")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -970,7 +970,7 @@ private struct AppInfoSheet: View {
         NavigationStack {
             List {
                 Section("About Phone") {
-                    LabeledContent("Version", value: "3.0.0")
+                    LabeledContent("Version", value: "3.0.3")
                     if !client.peerAppVersionName.isEmpty {
                         LabeledContent("Android App", value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))")
                     }

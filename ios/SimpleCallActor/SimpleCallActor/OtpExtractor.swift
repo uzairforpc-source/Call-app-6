@@ -65,7 +65,7 @@ enum OtpExtractor {
         let lowerSender = sender.lowercased()
         let hasKeyword = otpKeywords.contains { lowerBody.contains($0) }
         let isShortCode = (3...6).contains(sender.filter(\.isNumber).count) && !sender.hasPrefix("+")
-        let isKnownSender = knownBrands.contains { lowerSender.contains($0.match) || lowerBody.contains($0.match) }
+        let isKnownSender = knownBrands.contains { matchesBrand($0.match, in: lowerSender) || matchesBrand($0.match, in: lowerBody) }
 
         guard hasKeyword || (isKnownSender && lowerBody.contains("code")) || (isShortCode && lowerBody.contains("pin")) else {
             return nil
@@ -112,17 +112,26 @@ enum OtpExtractor {
         let lowerSender = sender.lowercased()
         let lowerBody = body.lowercased()
         for item in knownBrands {
-            if lowerSender.contains(item.match) {
+            if matchesBrand(item.match, in: lowerSender) {
                 return item.label
             }
         }
         for item in knownBrands {
-            if lowerBody.contains(item.match) {
+            if matchesBrand(item.match, in: lowerBody) {
                 return item.label
             }
         }
         let cleaned = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "Verification" : cleaned
+    }
+
+    private static func matchesBrand(_ token: String, in lowerText: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        if token.count <= 4 && !token.contains(" ") {
+            let escaped = NSRegularExpression.escapedPattern(for: token)
+            return lowerText.range(of: "\\b\(escaped)\\b", options: .regularExpression) != nil
+        }
+        return lowerText.contains(token)
     }
 
     private static func isPlausibleOtp(_ digits: String, fullText: String, matchRange: Range<String.Index>) -> Bool {
@@ -133,13 +142,10 @@ enum OtpExtractor {
             let before = String(fullText[prefixStart..<matchRange.lowerBound])
             if before.contains("/") || before.contains("-") { return false }
         }
-        // Check context immediately before digits to avoid PKR amounts / card tails / phone numbers
-        let backStart = fullText.index(matchRange.lowerBound, offsetBy: -6, limitedBy: fullText.startIndex) ?? fullText.startIndex
-        let prefix = fullText[backStart..<matchRange.lowerBound].lowercased()
-        if prefix.hasSuffix("rs.") || prefix.hasSuffix("rs ") || prefix.hasSuffix("pkr ") || prefix.hasSuffix("pkr") {
-            return false
-        }
-        if prefix.hasSuffix("****") || prefix.hasSuffix("xxxx") || prefix.hasSuffix("ending ") {
+        // Check context immediately before digits to avoid PKR/Rs amounts, card tails, or phone numbers
+        let backStart = fullText.index(matchRange.lowerBound, offsetBy: -8, limitedBy: fullText.startIndex) ?? fullText.startIndex
+        let prefix = String(fullText[backStart..<matchRange.lowerBound]).lowercased()
+        if prefix.range(of: #"(?:\brs\.?\s*|\bpkr\.?\s*|\*{4}|x{4}|ending\s+)$"#, options: .regularExpression) != nil {
             return false
         }
         // Check immediately after digits to avoid PKR decimals like "5000.00" or "%"

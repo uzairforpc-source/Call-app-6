@@ -248,7 +248,10 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     }
 
     nonisolated func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        let uuid = action.callUUID
         Task { @MainActor in
+            self.activeCalls[uuid] = true
+            self.currentCallUUID = uuid
             self.configureVoiceAudioSession()
             action.fulfill()
         }

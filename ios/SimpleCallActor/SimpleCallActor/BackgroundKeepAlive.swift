@@ -64,31 +64,59 @@ final class BackgroundKeepAlive {
 
     private func startIfAllowed() {
         lock.lock()
-        defer { lock.unlock() }
-        guard isEnabled, !isPausedForCall else { return }
-        if player?.isPlaying == true { return }
+        guard isEnabled, !isPausedForCall else {
+            lock.unlock()
+            return
+        }
+        let existingPlayer = player
+        if existingPlayer?.isPlaying == true {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
 
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
 
-            if player == nil {
+            var activePlayer = existingPlayer
+            if activePlayer == nil {
                 let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 1)
                 let created = try AVAudioPlayer(data: wavData)
                 created.volume = 0.0
                 created.numberOfLoops = -1
                 created.prepareToPlay()
-                player = created
+                activePlayer = created
             }
-            if player?.play() != true {
+
+            // Re-check state after blocking audio-session calls in case pauseForCall() raced
+            lock.lock()
+            let stillAllowed = isEnabled && !isPausedForCall
+            if !stillAllowed {
+                player = activePlayer
+                lock.unlock()
+                activePlayer?.stop()
+                return
+            }
+            lock.unlock()
+
+            if activePlayer?.play() != true {
                 let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 1)
                 let recreated = try AVAudioPlayer(data: wavData)
                 recreated.volume = 0.0
                 recreated.numberOfLoops = -1
                 recreated.prepareToPlay()
-                player = recreated
+                activePlayer = recreated
                 recreated.play()
+            }
+
+            lock.lock()
+            let finalAllowed = isEnabled && !isPausedForCall
+            player = activePlayer
+            lock.unlock()
+            if !finalAllowed {
+                activePlayer?.stop()
             }
         } catch {
             // Leave silently unstarted if system denies audio session momentarily
