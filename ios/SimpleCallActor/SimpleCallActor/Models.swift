@@ -153,33 +153,42 @@ enum AppBadgeMode: String, CaseIterable, Identifiable {
 }
 
 enum RingtonePreset: String, CaseIterable, Identifiable {
+    case systemDefault = "system_default"
+    case reflection = "reflection"
+    case opening = "opening"
     case classic = "classic"
     case marimba = "marimba"
     case chime = "chime"
+    case digital = "digital"
     case pulse = "pulse"
-    case systemDefault = "system_default"
     case custom = "custom"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .systemDefault: return "iPhone Default"
+        case .reflection: return "Reflection Chime"
+        case .opening: return "Opening Bright"
         case .classic: return "Classic Dual-Tone"
         case .marimba: return "Marimba"
         case .chime: return "Crystal Chime"
+        case .digital: return "Digital Bell"
         case .pulse: return "Soft Pulse"
-        case .systemDefault: return "iPhone Default"
         case .custom: return "Custom Audio File"
         }
     }
 
     var soundFileName: String? {
         switch self {
+        case .systemDefault, .custom: return nil
+        case .reflection: return "trrn_ring_reflection.wav"
+        case .opening: return "trrn_ring_opening.wav"
         case .classic: return "trrn_ring.wav"
         case .marimba: return "trrn_ring_marimba.wav"
         case .chime: return "trrn_ring_chime.wav"
+        case .digital: return "trrn_ring_digital.wav"
         case .pulse: return "trrn_ring_pulse.wav"
-        case .systemDefault, .custom: return nil
         }
     }
 }

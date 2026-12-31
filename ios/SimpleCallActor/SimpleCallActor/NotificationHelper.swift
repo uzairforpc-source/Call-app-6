@@ -149,8 +149,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
             if let customFileName, customRingtoneExists(fileName: customFileName) {
                 return customFileName
             }
-            return RingtonePreset.classic.soundFileName
-        case .classic, .marimba, .chime, .pulse:
+            return RingtonePreset.reflection.soundFileName
+        case .reflection, .opening, .classic, .marimba, .chime, .digital, .pulse:
             guard let name = preset.soundFileName else { return nil }
             if availableSounds.contains(name) || customRingtoneExists(fileName: name) {
                 return name
@@ -296,7 +296,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         }
         // Always use a real WAV file in Library/Sounds for local call notifications (never .defaultRingtone,
         // which can play silently or only vibrate on non-CallKit background notifications).
-        let fallback = soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring.wav"
+        let fallback = soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring_reflection.wav"
         let resolved = (availableSounds.contains(fallback) || customRingtoneExists(fileName: fallback)) ? fallback : "trrn_ring.wav"
         return [(resolved, Self.ringtoneChunkSec)]
     }
@@ -321,6 +321,9 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
 
         let chunkSec = Self.ringtoneChunkSec
         let presets: [(String, () -> Data)] = [
+            ("trrn_ring_reflection.wav", { Self.generateReflectionRingtoneWav(durationSec: chunkSec) }),
+            ("trrn_ring_opening.wav", { Self.generateOpeningRingtoneWav(durationSec: chunkSec) }),
+            ("trrn_ring_digital.wav", { Self.generateDigitalBellRingtoneWav(durationSec: chunkSec) }),
             ("trrn_ring.wav", { Self.generateClassicRingtoneWav(durationSec: chunkSec) }),
             ("trrn_ring_marimba.wav", { Self.generateMarimbaRingtoneWav(durationSec: chunkSec) }),
             ("trrn_ring_chime.wav", { Self.generateChimeRingtoneWav(durationSec: chunkSec) }),
@@ -476,6 +479,90 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
                 let fade = min(1.0, nt / 0.025) * min(1.0, (p.dur - nt) / 0.05)
                 let wave = 0.55 * sin(2.0 * .pi * 523.25 * nt) + 0.45 * sin(2.0 * .pi * 659.25 * nt)
                 sampleVal += wave * fade * 0.48
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Modern cascading bell chime inspired by the iPhone default ringtone.
+    private static func generateReflectionRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 2.6
+        let notes: [(start: Double, freq: Double, decay: Double)] = [
+            (0.00, 659.25, 6.2), (0.14, 987.77, 6.5), (0.28, 783.99, 6.0), (0.44, 1318.51, 5.0),
+            (0.76, 659.25, 6.2), (0.90, 987.77, 6.5), (1.04, 1174.66, 5.8), (1.20, 1567.98, 4.5),
+            (1.56, 1318.51, 5.5), (1.72, 987.77, 5.8), (1.90, 783.99, 4.8)
+        ]
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            for note in notes where ct >= note.start && ct < note.start + 0.95 {
+                let nt = ct - note.start
+                let env = min(1.0, nt / 0.007) * exp(-nt * note.decay)
+                let wave = 0.62 * sin(2.0 * .pi * note.freq * nt)
+                    + 0.26 * sin(2.0 * .pi * note.freq * 2.0 * nt) * exp(-nt * 10.5)
+                    + 0.12 * sin(2.0 * .pi * note.freq * 3.0 * nt) * exp(-nt * 16.0)
+                sampleVal += wave * env * 0.46
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Bright upbeat warm arpeggio call tone.
+    private static func generateOpeningRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 2.4
+        let notes: [(start: Double, freq: Double)] = [
+            (0.00, 587.33), (0.12, 739.99), (0.24, 880.00), (0.36, 1174.66),
+            (0.56, 880.00), (0.72, 1174.66), (0.92, 1479.98), (1.16, 1174.66)
+        ]
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            for note in notes where ct >= note.start && ct < note.start + 0.55 {
+                let nt = ct - note.start
+                let env = min(1.0, nt / 0.006) * exp(-nt * 8.5)
+                let wave = 0.70 * sin(2.0 * .pi * note.freq * nt)
+                    + 0.22 * sin(2.0 * .pi * note.freq * 2.0 * nt) * exp(-nt * 14.0)
+                    + 0.08 * sin(2.0 * .pi * note.freq * 4.0 * nt) * exp(-nt * 20.0)
+                sampleVal += wave * env * 0.45
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Crisp digital twin-bell trill ringtone.
+    private static func generateDigitalBellRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 3.2
+        let activeDur = 1.35
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            if ct < activeDur {
+                let t = Double(i) / Double(sampleRate)
+                let strikePhase = ct.truncatingRemainder(dividingBy: 0.055)
+                let hammerEnv = 0.55 + 0.45 * exp(-strikePhase * 45.0)
+                let overallEnv = min(1.0, ct / 0.015) * min(1.0, (activeDur - ct) / 0.03)
+                let wave = 0.50 * sin(2.0 * .pi * 1046.50 * t)
+                    + 0.32 * sin(2.0 * .pi * 1396.91 * t)
+                    + 0.18 * sin(2.0 * .pi * 2093.00 * t)
+                sampleVal = wave * hammerEnv * overallEnv * 0.52
             }
             var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
             withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
@@ -732,48 +819,30 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         try? session.setActive(true)
 
         var startedPlayer = false
-        if ringtonePreset == .systemDefault {
-            // Loop a single clean dual-tone ringtone on AVAudioSession.playback (no overlapping alert sound)
-            let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
+        let chosenName: String = {
+            if ringtonePreset == .systemDefault {
+                return "trrn_ring_reflection.wav"
+            }
+            return soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring_reflection.wav"
+        }()
+        if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
+           let player = try? AVAudioPlayer(contentsOf: url) {
+            player.numberOfLoops = -1
+            player.volume = 1.0
+            player.prepareToPlay()
+            startedPlayer = player.play()
+            if startedPlayer {
+                ringPlayer = player
+            }
+        }
+        if !startedPlayer {
+            let wav = Self.generateReflectionRingtoneWav(durationSec: 5.2)
             if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
                 player.numberOfLoops = -1
                 player.volume = 1.0
                 player.prepareToPlay()
-                startedPlayer = player.play()
-                if startedPlayer {
+                if player.play() {
                     ringPlayer = player
-                }
-            }
-            if !startedPlayer {
-                AudioServicesPlayAlertSound(1005)
-                let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
-                    guard let self, self.isRinging else { return }
-                    AudioServicesPlayAlertSound(1005)
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                systemRingTimer = timer
-            }
-        } else {
-            let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
-            if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
-               let player = try? AVAudioPlayer(contentsOf: url) {
-                player.numberOfLoops = -1
-                player.volume = 1.0
-                player.prepareToPlay()
-                startedPlayer = player.play()
-                if startedPlayer {
-                    ringPlayer = player
-                }
-            }
-            if !startedPlayer {
-                let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
-                if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
-                    player.numberOfLoops = -1
-                    player.volume = 1.0
-                    player.prepareToPlay()
-                    if player.play() {
-                        ringPlayer = player
-                    }
                 }
             }
         }
@@ -810,34 +879,62 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         customFileName: String?,
         onFinished: (() -> Void)? = nil
     ) {
-        stopPreview()
+        stopPreview(resumeKeepAlive: false)
+        prepareRingtoneFilesIfNeeded()
+        BackgroundKeepAlive.shared.pauseForCall()
+
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
         try? session.setActive(true)
 
         onPreviewFinished = onFinished
-        if preset == .systemDefault {
-            AudioServicesPlayAlertSound(1005)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.onPreviewFinished?()
-                self?.onPreviewFinished = nil
-                BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+        let targetName: String = {
+            if preset == .systemDefault {
+                return "trrn_ring_reflection.wav"
             }
-            return
-        }
-        let targetName = soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring.wav"
+            return soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring_reflection.wav"
+        }()
+
+        var started = false
         if let url = soundUrl(for: targetName), FileManager.default.fileExists(atPath: url.path),
            let player = try? AVAudioPlayer(contentsOf: url) {
             player.delegate = self
             player.numberOfLoops = 0
-            player.volume = 0.9
+            player.volume = 1.0
             player.prepareToPlay()
-            player.play()
-            previewPlayer = player
-        } else {
+            started = player.play()
+            if started {
+                previewPlayer = player
+            }
+        }
+        if !started {
+            let wav: Data = {
+                switch preset {
+                case .classic: return Self.generateClassicRingtoneWav(durationSec: 4.0)
+                case .marimba: return Self.generateMarimbaRingtoneWav(durationSec: 4.0)
+                case .chime: return Self.generateChimeRingtoneWav(durationSec: 4.8)
+                case .digital: return Self.generateDigitalBellRingtoneWav(durationSec: 3.2)
+                case .opening: return Self.generateOpeningRingtoneWav(durationSec: 4.8)
+                case .pulse: return Self.generatePulseRingtoneWav(durationSec: 4.4)
+                case .systemDefault, .reflection, .custom: return Self.generateReflectionRingtoneWav(durationSec: 5.2)
+                }
+            }()
+            if let fallbackPlayer = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+                fallbackPlayer.delegate = self
+                fallbackPlayer.numberOfLoops = 0
+                fallbackPlayer.volume = 1.0
+                fallbackPlayer.prepareToPlay()
+                started = fallbackPlayer.play()
+                if started {
+                    previewPlayer = fallbackPlayer
+                }
+            }
+        }
+        if !started {
             AudioServicesPlaySystemSound(1005)
             onPreviewFinished?()
             onPreviewFinished = nil
+            BackgroundKeepAlive.shared.resumeAfterCall()
         }
     }
 
@@ -847,19 +944,23 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         onPreviewFinished?()
         onPreviewFinished = nil
         if resumeKeepAlive {
-            BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+            BackgroundKeepAlive.shared.resumeAfterCall()
         }
     }
 
     func previewSmsTone(preset: SmsTonePreset) {
         guard preset != .silent else { return }
-        stopPreview()
+        stopPreview(resumeKeepAlive: false)
+        BackgroundKeepAlive.shared.pauseForCall()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
         try? session.setActive(true)
 
         if preset == .systemDefault {
             AudioServicesPlaySystemSound(1007)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                BackgroundKeepAlive.shared.resumeAfterCall()
+            }
             return
         }
         if let name = preset.soundFileName, let url = soundUrl(for: name),
@@ -869,10 +970,14 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
             player.numberOfLoops = 0
             player.volume = 0.9
             player.prepareToPlay()
-            player.play()
-            previewPlayer = player
-        } else {
-            AudioServicesPlaySystemSound(1007)
+            if player.play() {
+                previewPlayer = player
+                return
+            }
+        }
+        AudioServicesPlaySystemSound(1007)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            BackgroundKeepAlive.shared.resumeAfterCall()
         }
     }
 
@@ -899,7 +1004,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
             DispatchQueue.main.async { [weak self] in
                 self?.onPreviewFinished?()
                 self?.onPreviewFinished = nil
-                BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+                BackgroundKeepAlive.shared.resumeAfterCall()
             }
         }
     }

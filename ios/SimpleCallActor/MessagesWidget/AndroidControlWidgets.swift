@@ -347,7 +347,7 @@ struct AndroidDataLiveActivity: Widget {
                             .fill(context.state.isConnected ? accentGreen : Color.orange)
                             .frame(width: 7, height: 7)
                     }
-                    Text("Mobile Data: \(context.state.mobileDataEnabled ? "ON" : "OFF") · SIM \(context.state.dataSimSlot + 1)")
+                    Text("\(context.state.isConnected ? "Calls Ready" : "Reconnecting") · Data \(context.state.mobileDataEnabled ? "ON" : "OFF") · SIM \(context.state.dataSimSlot + 1)")
                         .font(.caption.weight(.medium))
                         .foregroundColor(.white.opacity(0.82))
                 }

@@ -324,7 +324,7 @@ object ActualChecklistHelper {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0)
             }
-            val vName = info.versionName ?: "3.0.4"
+            val vName = info.versionName ?: "3.0.5"
             val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
             } else {
@@ -332,7 +332,7 @@ object ActualChecklistHelper {
                 info.versionCode.toLong()
             }
             vName to vCode
-        }.getOrDefault("3.0.4" to 35L)
+        }.getOrDefault("3.0.5" to 36L)
     }
 
     data class ModuleSyncResult(

@@ -13,6 +13,14 @@ final class BackgroundKeepAlive {
     private var isEnabled = false
     private var isPausedForCall = false
     private var observerRegistered = false
+    private var isCurrentlyPlaying = false
+
+    var isActivelyRunning: Bool {
+        lock.lock()
+        let active = isEnabled && !isPausedForCall && isCurrentlyPlaying
+        lock.unlock()
+        return active
+    }
 
     private init() {}
 
@@ -25,10 +33,23 @@ final class BackgroundKeepAlive {
         }
         lock.unlock()
         if shouldRegister {
-            NotificationCenter.default.addObserver(
+            let nc = NotificationCenter.default
+            nc.addObserver(
                 self,
                 selector: #selector(handleInterruption(_:)),
                 name: AVAudioSession.interruptionNotification,
+                object: nil
+            )
+            nc.addObserver(
+                self,
+                selector: #selector(handleRouteChange(_:)),
+                name: AVAudioSession.routeChangeNotification,
+                object: nil
+            )
+            nc.addObserver(
+                self,
+                selector: #selector(handleMediaServicesReset(_:)),
+                name: AVAudioSession.mediaServicesWereResetNotification,
                 object: nil
             )
         }
@@ -57,19 +78,22 @@ final class BackgroundKeepAlive {
         lock.lock()
         let allowed = isEnabled && !isPausedForCall
         let playing = player?.isPlaying == true
+        isCurrentlyPlaying = playing
         lock.unlock()
         guard allowed, !playing else { return }
         startIfAllowed()
     }
 
-    private func startIfAllowed() {
+    private func startIfAllowed(forceRecreate: Bool = false) {
         lock.lock()
         guard isEnabled, !isPausedForCall else {
+            isCurrentlyPlaying = false
             lock.unlock()
             return
         }
-        let existingPlayer = player
+        let existingPlayer = forceRecreate ? nil : player
         if existingPlayer?.isPlaying == true {
+            isCurrentlyPlaying = true
             lock.unlock()
             return
         }
@@ -82,9 +106,10 @@ final class BackgroundKeepAlive {
 
             var activePlayer = existingPlayer
             if activePlayer == nil {
-                let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 1)
+                let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 2)
                 let created = try AVAudioPlayer(data: wavData)
-                created.volume = 0.0
+                // Pure zero PCM is completely silent; tiny gain prevents iOS from reclaiming a 0.0-muted player.
+                created.volume = 0.01
                 created.numberOfLoops = -1
                 created.prepareToPlay()
                 activePlayer = created
@@ -95,37 +120,43 @@ final class BackgroundKeepAlive {
             let stillAllowed = isEnabled && !isPausedForCall
             if !stillAllowed {
                 player = activePlayer
+                isCurrentlyPlaying = false
                 lock.unlock()
                 activePlayer?.stop()
                 return
             }
             lock.unlock()
 
-            if activePlayer?.play() != true {
-                let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 1)
+            var started = activePlayer?.play() == true
+            if !started {
+                let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 2)
                 let recreated = try AVAudioPlayer(data: wavData)
-                recreated.volume = 0.0
+                recreated.volume = 0.01
                 recreated.numberOfLoops = -1
                 recreated.prepareToPlay()
                 activePlayer = recreated
-                recreated.play()
+                started = recreated.play()
             }
 
             lock.lock()
             let finalAllowed = isEnabled && !isPausedForCall
             player = activePlayer
+            isCurrentlyPlaying = finalAllowed && started
             lock.unlock()
             if !finalAllowed {
                 activePlayer?.stop()
             }
         } catch {
-            // Leave silently unstarted if system denies audio session momentarily
+            lock.lock()
+            isCurrentlyPlaying = false
+            lock.unlock()
         }
     }
 
     private func stopPlayer() {
         lock.lock()
         player?.stop()
+        isCurrentlyPlaying = false
         lock.unlock()
     }
 
@@ -142,6 +173,28 @@ final class BackgroundKeepAlive {
             if canResume {
                 startIfAllowed()
             }
+        }
+    }
+
+    @objc private func handleRouteChange(_ notification: Notification) {
+        lock.lock()
+        let canResume = isEnabled && !isPausedForCall
+        lock.unlock()
+        guard canResume else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.ensureRunningIfEnabled()
+        }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        lock.lock()
+        player = nil
+        isCurrentlyPlaying = false
+        let canResume = isEnabled && !isPausedForCall
+        lock.unlock()
+        guard canResume else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.startIfAllowed(forceRecreate: true)
         }
     }
 

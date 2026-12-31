@@ -523,7 +523,11 @@ final class ActorClient: ObservableObject {
         if let rawPins = defaults.dictionary(forKey: Keys.pinnedMessagesByThread) as? [String: String] {
             self.pinnedMessageIdsByThread = rawPins
         }
-        self.dataLiveActivityEnabled = false
+        if defaults.object(forKey: Keys.dataLiveActivityEnabled) != nil {
+            self.dataLiveActivityEnabled = defaults.bool(forKey: Keys.dataLiveActivityEnabled)
+        } else {
+            self.dataLiveActivityEnabled = false
+        }
         // Built-in always-on defaults (redundant UI toggles removed for cleaner Settings)
         self.aecEnabled = true
         if defaults.object(forKey: Keys.micBoostEnabled) != nil {
@@ -561,7 +565,11 @@ final class ActorClient: ObservableObject {
             self.vibrateForIncomingSms = defaults.bool(forKey: Keys.vibrateForIncomingSms)
         }
         self.callKitEnabled = true
-        self.keepAliveWhileLocked = true
+        if defaults.object(forKey: Keys.keepAliveWhileLocked) != nil {
+            self.keepAliveWhileLocked = defaults.bool(forKey: Keys.keepAliveWhileLocked)
+        } else {
+            self.keepAliveWhileLocked = true
+        }
         self.autoCopyOtp = true
         if let rawMode = defaults.string(forKey: Keys.badgeMode),
            let mode = AppBadgeMode(rawValue: rawMode) {
@@ -950,6 +958,25 @@ final class ActorClient: ObservableObject {
                 subtitle: subtitle,
                 isOutgoing: isOutgoingDialing
             )
+        } else if isBound && keepAliveWhileLocked {
+            var bgTask: UIBackgroundTaskIdentifier = .invalid
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "trrn-bg-handoff") {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+            BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+            if connectionState == .connected && isSocketAlive {
+                sendHeartbeatProbe()
+            }
+            syncDataLiveActivityIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
         }
     }
 
@@ -1393,6 +1420,10 @@ final class ActorClient: ObservableObject {
         if preset == .custom && !NotificationHelper.shared.customRingtoneExists(fileName: customRingtoneFileName) {
             soundStatusMessage = "Import an audio file first to use a custom ringtone."
             return
+        }
+        if isPreviewingRingtone {
+            NotificationHelper.shared.stopPreview()
+            isPreviewingRingtone = false
         }
         ringtonePreset = preset
         defaults.set(preset.rawValue, forKey: Keys.ringtonePreset)

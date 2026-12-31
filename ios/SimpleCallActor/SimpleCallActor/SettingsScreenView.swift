@@ -305,6 +305,47 @@ struct IosSettingsView: View {
                     .disabled(!isConnected)
                 }
 
+                // 4b. Background & Lock Screen Keep-Alive
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { client.keepAliveWhileLocked },
+                        set: { next in
+                            CallHaptics.controlTap()
+                            client.toggleKeepAliveWhileLocked(next)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Keep Alive When Locked", systemImage: "lock.rotation")
+                            Text(client.keepAliveWhileLocked
+                                 ? (client.callState != .idle ? "Paused during active call" : "Active — keeps call relay listening")
+                                 : "Off — calls may pause when locked")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(accent)
+
+                    Toggle(isOn: Binding(
+                        get: { client.dataLiveActivityEnabled },
+                        set: { next in
+                            CallHaptics.controlTap()
+                            client.setDataLiveActivityEnabled(next)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Pin on Lock Screen", systemImage: "pin.fill")
+                            Text("Shows live relay status & quick toggle on Lock Screen / Dynamic Island")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(accent)
+                } header: {
+                    Text("Background & Lock Screen")
+                } footer: {
+                    Text("Keep Phone open in the App Switcher (do not swipe it away) so iOS forwards calls and texts even when locked.")
+                }
+
                 // 5. Appearance (12 curated color themes)
                 Section("Appearance") {
                     Picker("Theme", selection: Binding(
@@ -382,22 +423,24 @@ struct IosSettingsView: View {
                         }
                     }
 
-                    HStack {
-                        Button {
-                            client.togglePreviewRingtone()
-                        } label: {
-                            Label(
-                                client.isPreviewingRingtone ? "Stop Preview" : "Preview Ringtone",
-                                systemImage: client.isPreviewingRingtone ? "stop.circle.fill" : "play.circle.fill"
-                            )
-                        }
-                        Spacer()
-                        Button {
-                            showRingtoneImporter = true
-                        } label: {
-                            Label("Import Audio...", systemImage: "square.and.arrow.down")
-                        }
+                    Button {
+                        CallHaptics.controlTap()
+                        client.togglePreviewRingtone()
+                    } label: {
+                        Label(
+                            client.isPreviewingRingtone ? "Stop Preview" : "Preview Ringtone",
+                            systemImage: client.isPreviewingRingtone ? "stop.circle.fill" : "play.circle.fill"
+                        )
                     }
+                    .buttonStyle(.borderless)
+
+                    Button {
+                        CallHaptics.controlTap()
+                        showRingtoneImporter = true
+                    } label: {
+                        Label("Import Audio...", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderless)
 
                     if let customName = client.customRingtoneDisplayName {
                         HStack {
@@ -595,7 +638,7 @@ struct IosSettingsView: View {
                         HStack {
                             Label("App Info & Diagnostics", systemImage: "info.circle.fill")
                             Spacer()
-                            Text("v3.0.4")
+                            Text("v3.0.5")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -958,7 +1001,7 @@ private struct AppInfoSheet: View {
         NavigationStack {
             List {
                 Section("About Phone") {
-                    LabeledContent("Version", value: "3.0.4")
+                    LabeledContent("Version", value: "3.0.5")
                     if !client.peerAppVersionName.isEmpty {
                         LabeledContent("Android App", value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))")
                     }

@@ -124,7 +124,7 @@ class GatewayAudioBridge(
             AudioHalStatus.UNSUPPORTED_VOICE_CALL_SOURCE ->
                 "Audio HAL rejected VOICE_CALL / VOICE_DOWNLINK capture source."
             AudioHalStatus.NO_ROOT_PRIVILEGE ->
-                "Privileged permissions CAPTURE_AUDIO_OUTPUT / MODIFY_AUDIO_ROUTING not granted. Enable/update Simple Call System Power Module v3.0.4 in Magisk and reboot."
+                "Privileged permissions CAPTURE_AUDIO_OUTPUT / MODIFY_AUDIO_ROUTING not granted. Enable/update Simple Call System Power Module v3.0.5 in Magisk and reboot."
         }
 
         return AudioCapabilityReport(
@@ -232,7 +232,7 @@ class GatewayAudioBridge(
                 audioTrack = createdTrack
             } else {
                 uplinkUsesVoiceStream = false
-                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY (if AudioPolicy says 'modify phone state not allowed', install System Power Module v3.0.4 and reboot).")
+                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY (if AudioPolicy says 'modify phone state not allowed', install System Power Module v3.0.5 and reboot).")
             }
         } else {
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")
