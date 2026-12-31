@@ -1,6 +1,6 @@
 # Simple Call — Full Application Knowledge & Engineering Guardrails
 
-This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.5` / Build `36`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
+This document is the living technical reference for **Simple Call** (`com.trrn.relay` on Android, `com.trrn.relay.actor` on iOS, `v3.0.6` / Build `37`). Update it on every architectural, protocol, build, or bugfix push so regressions are never reintroduced.
 
 ---
 
@@ -84,7 +84,9 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
      - `ios/SimpleCallActor/SimpleCallActor/Info.plist` (`CFBundleShortVersionString` + `CFBundleVersion`)
      - `ios/SimpleCallActor/MessagesWidget/Info.plist` (`CFBundleShortVersionString` + `CFBundleVersion`)
      - `ios/SimpleCallActor/SimpleCallActor/SettingsScreenView.swift` (displayed version strings)
-5. **No Web Preview**:
+5. **Gradle Kotlin DSL `java` Package Shadowing (`app/build.gradle.kts`)**:
+   - Inside `android { ... }` in `.gradle.kts`, Gradle's `java` extension accessor (`JavaPluginExtension`) shadows the `java` package, so `java.util.Base64` fails with `Unresolved reference: util`. Always put `import java.util.Base64` at the top of `app/build.gradle.kts` (before `plugins { }`) and reference `Base64` directly.
+6. **No Web Preview**:
    - The root Vite/React files are a minimal host shell only; do not add web preview UI.
 
 ---
@@ -98,6 +100,8 @@ Simple Call pairs a rooted dual-SIM **Android phone** (Gateway / "Actual phone")
 
 ## 6. Version History
 
+- **`v3.0.6` (Build `37`)** — Fixed Android Gradle Kotlin DSL build failure:
+  - Fixed `app/build.gradle.kts` `Unresolved reference: util` (`java.util.Base64` shadowed by Gradle's `java` extension inside `android { ... }`) by adding top-level `import java.util.Base64` before `plugins { }` and calling `Base64.getDecoder().decode(cleanB64)`.
 - **`v3.0.5` (Build `36`)** — iOS background/lock-screen reliability & ringtone preview fix:
   - **Background & Lock Screen keep-alive ("pinned")**: Persisted & restored `keepAliveWhileLocked` (default `true`) and `dataLiveActivityEnabled` (default `false`) from `UserDefaults` in `ActorClient.swift` (previously hardcoded on init). Hardened `BackgroundKeepAlive.swift` with `isActivelyRunning`, `AVAudioSession.routeChangeNotification` (0.25s resume) & `mediaServicesWereResetNotification` (0.4s recreate) observers, and `volume = 0.01` over pure zero-amplitude 2s PCM so iOS won't reclaim a `0.0`-muted player. In `ActorClient.handleAppEnteredBackground()`, acquires a `beginBackgroundTask(withName: "trrn-bg-handoff")` (ended on expiry or after 2s), restarts keep-alive if idle & bound, sends a heartbeat probe, and syncs the Live Activity. Updated `AndroidDataLiveActivity` Lock Screen card text to show `Calls Ready` / `Reconnecting`, and added a dedicated **`Background & Lock Screen`** section in `SettingsScreenView.swift` (Keep Alive When Locked + Pin on Lock Screen + guidance not to swipe-kill from App Switcher).
   - **Preview Ringtone bug fixed & expanded built-in presets**: Separated `Preview Ringtone` and `Import Audio...` out of their shared SwiftUI `Form` `HStack` into independent `.buttonStyle(.borderless)` rows in `SettingsScreenView.swift` (previously tapping Preview triggered `showRingtoneImporter = true`). Expanded `RingtonePreset` to 9 cases by adding `reflection` ("Reflection Chime"), `opening` ("Opening Bright"), and `digital` ("Digital Bell") synthesized as 24s 16 kHz mono WAVs in `Library/Sounds`. Updated `startRingtone` and `previewRingtone` in `NotificationHelper.swift` to loop real `AVAudioPlayer` audio under `.playback` (`.duckOthers`) — `.systemDefault` still returns `nil` to CallKit so real calls use the native iPhone system ringtone while in-app preview plays `Reflection Chime` instead of `AudioServicesPlayAlertSound(1005)`. `previewRingtone` pauses `BackgroundKeepAlive` and `stopPreview`/`audioPlayerDidFinishPlaying` resume it; `setRingtonePreset` stops any active preview before switching.

@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -14,8 +16,8 @@ android {
         applicationId = "com.trrn.relay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "3.0.5"
+        versionCode = 37
+        versionName = "3.0.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -29,7 +31,7 @@ android {
         val decodedFile = layout.buildDirectory.file("signing/trrn-debug.p12").get().asFile
         decodedFile.parentFile?.mkdirs()
         val cleanB64 = b64KeystoreFile.readText(Charsets.UTF_8).replace(Regex("\\s+"), "")
-        decodedFile.writeBytes(java.util.Base64.getDecoder().decode(cleanB64))
+        decodedFile.writeBytes(Base64.getDecoder().decode(cleanB64))
         decodedFile
     } else {
         primaryKeystoreFile
