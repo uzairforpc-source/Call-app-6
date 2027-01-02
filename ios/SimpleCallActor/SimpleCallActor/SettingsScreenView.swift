@@ -539,6 +539,12 @@ struct IosSettingsView: View {
             ))
             .tint(accent)
 
+            Toggle("Ask SIM Before Calling", isOn: Binding(
+                get: { client.askSimBeforeCall },
+                set: { client.toggleAskSimBeforeCall($0) }
+            ))
+            .tint(accent)
+
             Picker("Call Ringtone", selection: Binding(
                 get: { client.ringtonePreset },
                 set: { client.setRingtonePreset($0) }
@@ -775,7 +781,7 @@ struct IosSettingsView: View {
                 HStack {
                     Label("App Info & Diagnostics", systemImage: "info.circle.fill")
                     Spacer()
-                    Text("v3.0.8")
+                    Text("v3.2.1")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Image(systemName: "chevron.right")
@@ -1042,7 +1048,7 @@ private struct AppInfoSheet: View {
         NavigationStack {
             List {
                 Section("About Phone") {
-                    LabeledContent("Version", value: "3.0.8")
+                    LabeledContent("Version", value: "3.2.1")
                     if !client.peerAppVersionName.isEmpty {
                         LabeledContent("Android App", value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))")
                     }

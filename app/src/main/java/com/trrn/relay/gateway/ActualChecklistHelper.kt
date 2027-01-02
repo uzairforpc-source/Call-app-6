@@ -324,7 +324,7 @@ object ActualChecklistHelper {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0)
             }
-            val vName = info.versionName ?: "3.0.8"
+            val vName = info.versionName ?: "3.2.1"
             val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
             } else {
@@ -332,7 +332,7 @@ object ActualChecklistHelper {
                 info.versionCode.toLong()
             }
             vName to vCode
-        }.getOrDefault("3.0.8" to 39L)
+        }.getOrDefault("3.2.1" to 43L)
     }
 
     data class ModuleSyncResult(
@@ -588,8 +588,15 @@ object ActualChecklistHelper {
             settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
             device_config put activity_manager_native_boot use_freezer true >/dev/null 2>&1 || true
             settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
+            settings put global soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+            settings put secure soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+            settings put system soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+            if ! dumpsys tethering 2>/dev/null | grep -qiE "TETHERING_STATE_TETHERED|ap0|softap|swlan"; then
+              cmd connectivity start-tethering wifi >/dev/null 2>&1 || true
+            fi
             if command -v iw >/dev/null 2>&1; then
-              for IFACE in wlan0 ap0; do
+              IW_IFACES=$( { iw dev 2>/dev/null | awk '/Interface /{print $2}'; printf '%s\n' wlan0 wlan1 ap0 ap1 swlan0 softap0; } | awk 'NF' | sort -u )
+              for IFACE in ${'$'}IW_IFACES; do
                 iw dev "${'$'}IFACE" set power_save off >/dev/null 2>&1 || true
               done
             fi

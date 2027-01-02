@@ -238,4 +238,39 @@ class TrrnProtocolTest {
         assertNull(gatewayCipher.decryptEnvelope(tampered))
         assertEquals("""{"type":"HEARTBEAT","seq":1}""", gatewayCipher.decryptEnvelope(validNext))
     }
+
+    @Test
+    fun adaptiveOpusControllerScalesBitrateAndFecWithLoss() {
+        val clean = com.trrn.relay.protocol.AdaptiveOpusController.selectTarget(lossPct = 0.0, jitterMs = 4.0)
+        assertEquals(36_000, clean.bitrateBps)
+        assertEquals(5, clean.packetLossPercent)
+
+        val moderate = com.trrn.relay.protocol.AdaptiveOpusController.selectTarget(lossPct = 8.0, jitterMs = 14.0)
+        assertEquals(26_000, moderate.bitrateBps)
+        assertEquals(20, moderate.packetLossPercent)
+
+        val severe = com.trrn.relay.protocol.AdaptiveOpusController.selectTarget(lossPct = 24.0, jitterMs = 30.0)
+        assertEquals(20_000, severe.bitrateBps)
+        assertEquals(35, severe.packetLossPercent)
+
+        val ctrl = com.trrn.relay.protocol.AdaptiveOpusController(minUpdateIntervalMs = 1_000L)
+        // Too few samples -> no change yet
+        assertNull(ctrl.recordWindow(received = 4, lost = 0, smoothedJitterMs = 4.0, nowMs = 200L))
+        // Clean window >= 40 frames -> upgrades to 36 kbps / 5% loss hint
+        val up = ctrl.recordWindow(received = 40, lost = 0, smoothedJitterMs = 4.0, nowMs = 1_000L)
+        assertNotNull(up)
+        assertEquals(36_000, up!!.bitrateBps)
+        assertEquals(5, up.packetLossPercent)
+        // Sudden heavy loss >= 6% worsening -> adapts down promptly even before next full interval
+        val down = ctrl.recordWindow(received = 15, lost = 15, smoothedJitterMs = 25.0, nowMs = 1_600L)
+        assertNotNull(down)
+        assertTrue("Bitrate should drop under severe packet loss", down!!.bitrateBps <= 22_000)
+        assertTrue("FEC loss hint should rise under severe packet loss", down.packetLossPercent >= 28)
+
+        // Moderate +10% spike from clean link must also trigger fast downshift (regression for pre-update delta bug)
+        val spikeCtrl = com.trrn.relay.protocol.AdaptiveOpusController(minUpdateIntervalMs = 1_000L)
+        assertNotNull(spikeCtrl.recordWindow(received = 40, lost = 0, smoothedJitterMs = 4.0, nowMs = 1_000L))
+        val spikeDown = spikeCtrl.recordWindow(received = 18, lost = 2, smoothedJitterMs = 10.0, nowMs = 1_600L)
+        assertNotNull("10% sudden loss jump should trigger worseningFast downshift", spikeDown)
+    }
 }

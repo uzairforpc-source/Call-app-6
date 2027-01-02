@@ -252,11 +252,10 @@ class AppPreferences(context: Context) {
         prefs.edit().putInt(KEY_VOICE_BOOST_PERCENT, clamped).apply()
     }
 
-    fun isAutoNetworkRecoveryEnabled(): Boolean =
-        prefs.getBoolean(KEY_AUTO_NETWORK_RECOVERY, true)
+    fun isAutoNetworkRecoveryEnabled(): Boolean = true
 
-    fun setAutoNetworkRecoveryEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_NETWORK_RECOVERY, enabled).apply()
+    fun setAutoNetworkRecoveryEnabled(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_NETWORK_RECOVERY, true).apply()
     }
 
     fun getSharedWifiSsids(): List<String> {

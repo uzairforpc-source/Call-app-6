@@ -48,6 +48,7 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var lastPacketArrivalAt: CFAbsoluteTime = 0
     private var smoothedJitterMs: Double = 8.0
     private var samples: [Int16]
+    private var renderScratch: [Float]
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
     private var count: Int = 0
@@ -79,19 +80,28 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var smoothGain: Float = 1.35
     private var gateGain: Float = 1.0
     private var renderCalls: UInt64 = 0
+    private var adaptiveOpus = AdaptiveOpusController()
+    private var smoothedFillSamples: Double = Double(ActorConstants.samplesPerFrame * 4)
+    private var readPhase: Double = 0.0
+    private var driftRate: Double = 1.0
+    private var prevDriftSample: Float = 0.0
+    private var driftScratch: [Float]
+    var onAdaptiveCodecHint: ((Int32, Int32, Int32) -> Void)?
 
     init(
-        capacity: Int = ActorConstants.samplesPerFrame * 32,      // 640ms ring headroom
-        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 4, // 80ms initial cushion
-        maxBuffered: Int = ActorConstants.samplesPerFrame * 12     // 240ms initial cap
+        capacity: Int = ActorConstants.samplesPerFrame * 24,      // 480ms ring headroom
+        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 2, // 40ms initial cushion for crisp low-latency calls
+        maxBuffered: Int = ActorConstants.samplesPerFrame * 7      // 140ms initial cap
     ) {
         self.capacity = capacity
-        self.minPrebuffer = ActorConstants.samplesPerFrame * 3     // 60ms strong 2.4 GHz floor
-        self.maxPrebuffer = ActorConstants.samplesPerFrame * 6     // 120ms weak Wi-Fi ceiling
+        self.minPrebuffer = ActorConstants.samplesPerFrame * 2     // 40ms strong Hotspot floor
+        self.maxPrebuffer = ActorConstants.samplesPerFrame * 4     // 80ms weak Wi-Fi ceiling
         self.adaptivePrebuffer = min(max(targetPrebuffer, self.minPrebuffer), self.maxPrebuffer)
         self.adaptiveMaxBuffered = max(maxBuffered, self.adaptivePrebuffer * 2)
-        self.adaptiveReorderCap = 5
+        self.adaptiveReorderCap = 3
         self.samples = [Int16](repeating: 0, count: capacity)
+        self.renderScratch = [Float](repeating: 0.0, count: 4096)
+        self.driftScratch = [Float](repeating: 0.0, count: 4128)
     }
 
     private func updateAdaptiveTargetsLocked(now: CFAbsoluteTime) {
@@ -99,8 +109,8 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
             let deltaMs = (now - lastPacketArrivalAt) * 1000.0
             if deltaMs > 0.0 && deltaMs < 250.0 {
                 let instJitter = abs(deltaMs - 20.0)
-                let alpha = instJitter > smoothedJitterMs ? 0.25 : 0.03
-                smoothedJitterMs += alpha * (instJitter - smoothedJitterMs)
+                let alpha = instJitter > smoothedJitterMs ? 0.20 : 0.08
+                smoothedJitterMs = min(60.0, smoothedJitterMs + alpha * (instJitter - smoothedJitterMs))
                 applyAdaptiveProfileLocked()
             }
         }
@@ -108,32 +118,32 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     }
 
     private func bumpJitterLocked(byMs deltaMs: Double) {
-        smoothedJitterMs = min(120.0, smoothedJitterMs + deltaMs)
+        smoothedJitterMs = min(60.0, smoothedJitterMs + deltaMs)
         applyAdaptiveProfileLocked()
     }
 
     private func applyAdaptiveProfileLocked() {
         let frame = ActorConstants.samplesPerFrame
         if smoothedJitterMs < 6.0 {
-            // Strong 2.4 GHz hotspot: low delay without chopping syllables
-            adaptivePrebuffer = max(minPrebuffer, frame * 3) // 60ms
+            // Dedicated Hotspot plain call mode: ultra-low delay
+            adaptivePrebuffer = max(minPrebuffer, frame * 2) // 40ms
+            adaptiveMaxBuffered = frame * 5                  // 100ms
+            adaptiveReorderCap = 2                           // 40ms
+        } else if smoothedJitterMs < 18.0 {
+            // Normal 2.4 GHz link
+            adaptivePrebuffer = max(minPrebuffer, frame * 2) // 40ms
+            adaptiveMaxBuffered = frame * 7                  // 140ms
+            adaptiveReorderCap = 3                           // 60ms
+        } else if smoothedJitterMs < 35.0 {
+            // Noisy Wi-Fi
+            adaptivePrebuffer = min(maxPrebuffer, frame * 3) // 60ms
+            adaptiveMaxBuffered = frame * 8                  // 160ms
+            adaptiveReorderCap = 3                           // 60ms
+        } else {
+            // Weak link ceiling
+            adaptivePrebuffer = maxPrebuffer                 // 80ms
             adaptiveMaxBuffered = frame * 10                 // 200ms
             adaptiveReorderCap = 4                           // 80ms
-        } else if smoothedJitterMs < 18.0 {
-            // Normal 2.4 GHz Wi-Fi
-            adaptivePrebuffer = min(maxPrebuffer, frame * 4) // 80ms
-            adaptiveMaxBuffered = frame * 12                 // 240ms
-            adaptiveReorderCap = 5                           // 100ms
-        } else if smoothedJitterMs < 35.0 {
-            // Weak / congested Wi-Fi
-            adaptivePrebuffer = min(maxPrebuffer, frame * 5) // 100ms
-            adaptiveMaxBuffered = frame * 16                 // 320ms
-            adaptiveReorderCap = 6                           // 120ms
-        } else {
-            // Very weak Wi-Fi: prioritize smooth continuous speech
-            adaptivePrebuffer = maxPrebuffer                 // 120ms
-            adaptiveMaxBuffered = frame * 20                 // 400ms
-            adaptiveReorderCap = 8                           // 160ms
         }
     }
 
@@ -150,10 +160,10 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         hasSeq = false
         expectedSeq = 0
         lastPacketArrivalAt = 0
-        smoothedJitterMs = 8.0
-        adaptivePrebuffer = ActorConstants.samplesPerFrame * 4
-        adaptiveMaxBuffered = ActorConstants.samplesPerFrame * 12
-        adaptiveReorderCap = 5
+        smoothedJitterMs = 6.0
+        adaptivePrebuffer = ActorConstants.samplesPerFrame * 2
+        adaptiveMaxBuffered = ActorConstants.samplesPerFrame * 7
+        adaptiveReorderCap = 3
         reorderSlots.removeAll(keepingCapacity: true)
         dcPrevIn = 0.0
         dcPrevOut = 0.0
@@ -162,6 +172,11 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         smoothGain = 1.35
         gateGain = 1.0
         renderCalls = 0
+        adaptiveOpus.reset()
+        smoothedFillSamples = Double(ActorConstants.samplesPerFrame * 2)
+        readPhase = 0.0
+        driftRate = 1.0
+        prevDriftSample = 0.0
         lock.unlock()
     }
 
@@ -212,13 +227,6 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         }
     }
 
-    private func drainOrderedOpsLocked(into ops: inout [PendingDecodeOp]) {
-        while let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
-            ops.append(.frame(nextPkt))
-            expectedSeq = expectedSeq &+ 1
-        }
-    }
-
     func push(seq: UInt32, pcm: Data, concealProvider: (() -> Data?)? = nil) {
         guard pcm.count >= 2 else { return }
         pushRaw(
@@ -249,19 +257,28 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         let now = CFAbsoluteTimeGetCurrent()
         var pendingOps: [PendingDecodeOp] = []
         var resetRing = false
+        var adaptiveHint: AdaptiveOpusTarget? = nil
+        var windowRx = 0
+        var windowLost = 0
 
         lock.lock()
         updateAdaptiveTargetsLocked(now: now)
         if !hasSeq {
             hasSeq = true
             expectedSeq = seq &+ 1
+            windowRx += 1
             pendingOps.append(.frame(incoming))
         } else {
             let delta = Int32(bitPattern: seq &- expectedSeq)
             if delta == 0 {
+                windowRx += 1
                 pendingOps.append(.frame(incoming))
                 expectedSeq = expectedSeq &+ 1
-                drainOrderedOpsLocked(into: &pendingOps)
+                while let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
+                    windowRx += 1
+                    pendingOps.append(.frame(nextPkt))
+                    expectedSeq = expectedSeq &+ 1
+                }
             } else if delta < 0 && delta > -40 {
                 // Late / duplicate packet already emitted
                 lock.unlock()
@@ -270,7 +287,9 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
                 // Stream restarted or jumped significantly
                 resetRing = true
                 reorderSlots.removeAll(keepingCapacity: true)
+                adaptiveOpus.reset()
                 expectedSeq = seq &+ 1
+                windowRx += 1
                 pendingOps.append(.frame(incoming))
             } else {
                 // Slightly ahead (out-of-order 2.4 GHz Wi-Fi packet): adaptively hold 4–8 slots (80–160ms)
@@ -279,12 +298,14 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
                 }
                 while reorderSlots.count > adaptiveReorderCap {
                     if let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
+                        windowRx += 1
                         pendingOps.append(.frame(nextPkt))
                         expectedSeq = expectedSeq &+ 1
                     } else if let minKey = reorderSlots.keys.min(by: { Int32(bitPattern: $0 &- expectedSeq) < Int32(bitPattern: $1 &- expectedSeq) }),
                               let minPkt = reorderSlots.removeValue(forKey: minKey) {
                         let gap = Int32(bitPattern: minKey &- expectedSeq)
                         if gap > 0 && gap <= 4 {
+                            windowLost += Int(gap)
                             bumpJitterLocked(byMs: 6.0)
                             if gap > 1 {
                                 for _ in 0..<(gap - 1) {
@@ -296,17 +317,29 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
                             } else {
                                 pendingOps.append(.conceal(sampleCount: ActorConstants.samplesPerFrame))
                             }
+                        } else if gap > 4 {
+                            windowLost += min(12, Int(gap))
                         }
                         expectedSeq = minKey &+ 1
+                        windowRx += 1
                         pendingOps.append(.frame(minPkt))
-                        drainOrderedOpsLocked(into: &pendingOps)
+                        while let nextPkt = reorderSlots.removeValue(forKey: expectedSeq) {
+                            windowRx += 1
+                            pendingOps.append(.frame(nextPkt))
+                            expectedSeq = expectedSeq &+ 1
+                        }
                     } else {
                         break
                     }
                 }
             }
         }
+        adaptiveHint = adaptiveOpus.recordWindow(received: windowRx, lost: windowLost, smoothedJitterMs: smoothedJitterMs, now: now)
         lock.unlock()
+
+        if let hint = adaptiveHint {
+            onAdaptiveCodecHint?(hint.bitrateBps, hint.packetLossPercent, hint.complexity)
+        }
 
         guard !pendingOps.isEmpty || resetRing else { return }
 
@@ -344,6 +377,9 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
             writeIndex = 0
             count = 0
             primed = false
+            readPhase = 0.0
+            driftRate = 1.0
+            prevDriftSample = 0.0
             resumeFadeSamplesRemaining = 48
             resumeFromSample = lastSample
         }
@@ -381,6 +417,13 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     }
 
     func render(into dst: UnsafeMutablePointer<Float>, frameCount: Int) {
+        let cap = capacity
+        var localLast: Float = 0.0
+        var localResumeRem: Int = 0
+        var localResumeFrom: Float = 0.0
+        var localUnderrun: Int = 0
+        let n = min(frameCount, renderScratch.count)
+
         lock.lock()
         renderCalls &+= 1
         if !primed {
@@ -398,81 +441,125 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
             }
         }
 
+        // Responsive clock-drift micro-resampling (±0.4% max, < 7 cents) keeps iOS & Android
+        // audio clocks locked tight over long calls so delay never creeps upward.
+        smoothedFillSamples += 0.04 * (Double(count) - smoothedFillSamples)
+        let targetFill = Double(adaptivePrebuffer)
+        let deadband = Double(ActorConstants.samplesPerFrame) * 0.75
+        let fillErr = smoothedFillSamples - targetFill
+        let desiredRate: Double
+        if abs(fillErr) <= deadband {
+            desiredRate = 1.0
+        } else {
+            desiredRate = max(0.996, min(1.004, 1.0 + fillErr / (Double(ActorConstants.samplesPerFrame) * 600.0)))
+        }
+        driftRate += 0.04 * (desiredRate - driftRate)
+        let activeRate = driftRate
+        let useDriftResample = (n > 1) && (abs(activeRate - 1.0) >= 0.00005) && (count > n + 4)
+
         var localCount = count
         var localRead = readIndex
-        var localLast = lastSample
-        var localResumeRem = resumeFadeSamplesRemaining
-        var localResumeFrom = resumeFromSample
-        var localUnderrun = underrunSamples
-        let cap = capacity
+        localLast = lastSample
+        localResumeRem = resumeFadeSamplesRemaining
+        localResumeFrom = resumeFromSample
+        localUnderrun = underrunSamples
 
-        let dcCoeff: Float = 0.992
-        let bassAlpha: Float = 0.085   // ~220 Hz 1-pole low-pass at 16 kHz
-        let bassBoost: Float = 0.24
-        let idleGain: Float = 1.25
-        let baseGain: Float = 1.45
-        let maxAutoGain: Float = 1.95
-
-        for i in 0..<frameCount {
-            var raw: Float
-            if localCount > 0 {
-                let s = Float(samples[localRead]) / 32768.0
-                localRead += 1
-                if localRead == cap { localRead = 0 }
-                localCount -= 1
-                if localUnderrun > 0 {
-                    // Start 3ms smooth crossfade when audio resumes after an underrun
-                    localResumeRem = 48
-                    localResumeFrom = localLast
-                    localUnderrun = 0
+        if useDriftResample {
+            let needed = min(driftScratch.count, Int(ceil(readPhase + Double(n) * activeRate)) + 2)
+            let consume = Int(readPhase + Double(n) * activeRate)
+            if needed <= driftScratch.count && localCount >= max(needed, consume + 1) {
+                for j in 0..<needed {
+                    let s = Float(samples[(localRead + j) % cap]) / 32768.0
+                    driftScratch[j] = s
                 }
-                if localResumeRem > 0 {
-                    let t = Float(49 - localResumeRem) / 49.0
-                    raw = localResumeFrom * (1.0 - t) + s * t
-                    localResumeRem -= 1
+                var pos = readPhase
+                var prevS = prevDriftSample
+                for i in 0..<n {
+                    let idx = Int(pos)
+                    let frac = Float(pos - Double(idx))
+                    let s0 = idx <= 0 ? prevS : driftScratch[idx - 1]
+                    let s1 = driftScratch[idx]
+                    var raw = s0 + (s1 - s0) * frac
+                    if localUnderrun > 0 {
+                        localResumeRem = 48
+                        localResumeFrom = localLast
+                        localUnderrun = 0
+                    }
+                    if localResumeRem > 0 {
+                        let t = Float(49 - localResumeRem) / 49.0
+                        raw = localResumeFrom * (1.0 - t) + raw * t
+                        localResumeRem -= 1
+                    }
+                    localLast = raw
+                    renderScratch[i] = raw
+                    pos += activeRate
+                }
+                let actualConsume = max(0, min(localCount, Int(floor(pos))))
+                prevDriftSample = actualConsume > 0 ? driftScratch[min(actualConsume - 1, needed - 1)] : prevS
+                readPhase = max(0.0, min(0.9999, pos - Double(actualConsume)))
+                localRead = (localRead + actualConsume) % cap
+                localCount -= actualConsume
+            } else {
+                readPhase = 0.0
+                for i in 0..<n {
+                    var raw: Float
+                    if localCount > 0 {
+                        let s = Float(samples[localRead]) / 32768.0
+                        localRead += 1
+                        if localRead == cap { localRead = 0 }
+                        localCount -= 1
+                        if localUnderrun > 0 {
+                            localResumeRem = 48
+                            localResumeFrom = localLast
+                            localUnderrun = 0
+                        }
+                        if localResumeRem > 0 {
+                            let t = Float(49 - localResumeRem) / 49.0
+                            raw = localResumeFrom * (1.0 - t) + s * t
+                            localResumeRem -= 1
+                        } else {
+                            raw = s
+                        }
+                        localLast = raw
+                    } else {
+                        localLast *= 0.96
+                        raw = localLast
+                        localUnderrun += 1
+                    }
+                    renderScratch[i] = raw
+                }
+                prevDriftSample = localLast
+            }
+        } else {
+            readPhase = 0.0
+            for i in 0..<n {
+                var raw: Float
+                if localCount > 0 {
+                    let s = Float(samples[localRead]) / 32768.0
+                    localRead += 1
+                    if localRead == cap { localRead = 0 }
+                    localCount -= 1
+                    if localUnderrun > 0 {
+                        localResumeRem = 48
+                        localResumeFrom = localLast
+                        localUnderrun = 0
+                    }
+                    if localResumeRem > 0 {
+                        let t = Float(49 - localResumeRem) / 49.0
+                        raw = localResumeFrom * (1.0 - t) + s * t
+                        localResumeRem -= 1
+                    } else {
+                        raw = s
+                    }
+                    localLast = raw
                 } else {
-                    raw = s
+                    localLast *= 0.96
+                    raw = localLast
+                    localUnderrun += 1
                 }
-                localLast = raw
-            } else {
-                // Smooth exponential decay down to zero (zero phase-jump clicks!)
-                localLast *= 0.96
-                raw = localLast
-                localUnderrun += 1
+                renderScratch[i] = raw
             }
-
-            // 1-pole DC blocker prevents modem DTX steps from clicking
-            let dcOut = raw - dcPrevIn + dcCoeff * dcPrevOut
-            dcPrevIn = raw
-            dcPrevOut = dcOut
-
-            // Soft bass warmth shelf
-            bassLp += bassAlpha * (dcOut - bassLp)
-            let warmed = dcOut + bassBoost * bassLp
-
-            // Gentle continuous speech leveling without between-word noise-floor pumping
-            let absVal = warmed < 0 ? -warmed : warmed
-            let envCoeff: Float = absVal > envLevel ? 0.006 : 0.00035
-            envLevel += envCoeff * (absVal - envLevel)
-
-            gateGain = 1.0
-
-            let speechRatio = max(0.0, min(1.0, (envLevel - 0.005) / 0.015))
-            let desiredAuto = min(maxAutoGain, max(baseGain, (0.19 / max(0.018, envLevel)) * 0.65))
-            let targetGain = idleGain + speechRatio * (desiredAuto - idleGain)
-            smoothGain += 0.0004 * (targetGain - smoothGain)
-
-            let boosted = warmed * smoothGain * gateGain
-            // Soft-knee tanh limiter prevents harsh clipping/buzz on the earpiece
-            let limited: Float
-            if boosted > 0.74 {
-                limited = 0.74 + 0.24 * tanhf((boosted - 0.74) / 0.24)
-            } else if boosted < -0.74 {
-                limited = -0.74 + 0.24 * tanhf((boosted + 0.74) / 0.24)
-            } else {
-                limited = boosted
-            }
-            dst[i] = max(-0.98, min(0.98, limited))
+            prevDriftSample = localLast
         }
 
         readIndex = localRead
@@ -481,13 +568,60 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         resumeFadeSamplesRemaining = localResumeRem
         resumeFromSample = localResumeFrom
         underrunSamples = localUnderrun
-        // Only re-prime if genuinely dry for > 180ms so transient Wi-Fi jitter never stutters
-        if localUnderrun > ActorConstants.samplesPerFrame * 9 {
+        // Only re-prime if genuinely dry for > 200ms so transient Wi-Fi double-talk jitter never cuts syllables
+        if localUnderrun > ActorConstants.samplesPerFrame * 10 {
             bumpJitterLocked(byMs: 8.0)
             primed = false
             underrunSamples = 0
+            readPhase = 0.0
         }
         lock.unlock()
+
+        // Balanced RX DSP outside lock (avoids stacked clipping with Android's VoiceBoostProcessor)
+        let dcCoeff: Float = 0.992
+        let bassAlpha: Float = 0.085   // ~220 Hz 1-pole low-pass at 16 kHz
+        let bassBoost: Float = 0.14
+        let idleGain: Float = 1.05
+        let baseGain: Float = 1.15
+        let maxAutoGain: Float = 1.48
+
+        for i in 0..<n {
+            let raw = renderScratch[i]
+
+            let dcOut = raw - dcPrevIn + dcCoeff * dcPrevOut
+            dcPrevIn = raw
+            dcPrevOut = dcOut
+
+            bassLp += bassAlpha * (dcOut - bassLp)
+            let warmed = dcOut + bassBoost * bassLp
+
+            let absVal = warmed < 0 ? -warmed : warmed
+            let envCoeff: Float = absVal > envLevel ? 0.006 : 0.00035
+            envLevel += envCoeff * (absVal - envLevel)
+
+            gateGain = 1.0
+
+            let speechRatio = max(0.0, min(1.0, (envLevel - 0.005) / 0.015))
+            let desiredAuto = min(maxAutoGain, max(baseGain, (0.19 / max(0.018, envLevel)) * 0.58))
+            let targetGain = idleGain + speechRatio * (desiredAuto - idleGain)
+            smoothGain += 0.0004 * (targetGain - smoothGain)
+
+            let boosted = warmed * smoothGain * gateGain
+            let limited: Float
+            if boosted > 0.78 {
+                limited = 0.78 + 0.20 * tanhf((boosted - 0.78) / 0.20)
+            } else if boosted < -0.78 {
+                limited = -0.78 + 0.20 * tanhf((boosted + 0.78) / 0.20)
+            } else {
+                limited = boosted
+            }
+            dst[i] = max(-0.98, min(0.98, limited))
+        }
+        if n < frameCount {
+            for i in n..<frameCount {
+                dst[i] = 0.0
+            }
+        }
     }
 }
 
@@ -609,18 +743,19 @@ final class PcmMicResampler {
         boostLock.lock()
         let boostActive = boostEnabled
         boostLock.unlock()
-        let baseMicGain: Float = boostActive ? 2.2 : 1.4
-        let maxMicGain: Float = boostActive ? 4.2 : 2.2
-        let targetLevel: Float = boostActive ? 0.30 : 0.22
-        let speechStart: Float = boostActive ? 0.0018 : 0.0032
+        // Tuned to stay clean without triggering Android/carrier double-talk AEC ducking
+        let baseMicGain: Float = boostActive ? 1.45 : 1.15
+        let maxMicGain: Float = boostActive ? 2.35 : 1.65
+        let targetLevel: Float = boostActive ? 0.21 : 0.17
+        let speechStart: Float = boostActive ? 0.0018 : 0.0030
         let speechSpan: Float = boostActive ? 0.006 : 0.010
-        let envAttack: Float = boostActive ? 0.012 : 0.008
-        let envRelease: Float = boostActive ? 0.0003 : 0.0004
-        let gainSmooth: Float = boostActive ? 0.0018 : 0.0012
-        let gateOpen: Float = boostActive ? 0.0028 : 0.0052
-        let gateClose: Float = boostActive ? 0.0010 : 0.0015
-        let gateFloor: Float = boostActive ? 0.80 : 0.85
-        let limiterKnee: Float = boostActive ? 0.72 : 0.78
+        let envAttack: Float = boostActive ? 0.010 : 0.008
+        let envRelease: Float = boostActive ? 0.00025 : 0.00035
+        let gainSmooth: Float = boostActive ? 0.0014 : 0.0010
+        let gateOpen: Float = boostActive ? 0.0022 : 0.0040
+        let gateClose: Float = boostActive ? 0.0008 : 0.0012
+        let gateFloor: Float = boostActive ? 0.94 : 0.96
+        let limiterKnee: Float = boostActive ? 0.78 : 0.82
         let limiterHeadroom: Float = 0.98 - limiterKnee
         let useAntiAlias = step > 1.05
         while pos < maxPos {
@@ -733,6 +868,7 @@ final class IosUdpAudioBridge {
     private var observers: [NSObjectProtocol] = []
     private let stateLock = UnfairLock()
     private let audioQueue = DispatchQueue(label: "com.trrn.relay.audio", qos: .userInteractive)
+    private let txQueue = DispatchQueue(label: "com.trrn.relay.audio.tx", qos: .userInteractive)
     private let onFirstPacketReceived: (() -> Void)?
     private let onAudioWarning: ((String) -> Void)?
     private let onForceDefaultModeFallback: (() -> Void)?
@@ -777,6 +913,10 @@ final class IosUdpAudioBridge {
         self.onAudioWarning = onAudioWarning
         self.onForceDefaultModeFallback = onForceDefaultModeFallback
         self.micResampler.setBoostEnabled(micBoostEnabled)
+        let cipherRef = self.cipher
+        self.jitterBuffer.onAdaptiveCodecHint = { bitrateBps, lossPct, complexity in
+            cipherRef.updateAdaptiveOpus(bitrateBps: bitrateBps, packetLossPercent: lossPct, complexity: complexity)
+        }
     }
 
     private static func makeConnection(hostIp: String, port: UInt16, bindLocalPort: Bool) -> NWConnection {
@@ -1555,10 +1695,19 @@ final class IosUdpAudioBridge {
         }
         stateLock.unlock()
 
+        // Offload Opus encode + AES-GCM + NWConnection.send onto dedicated serial txQueue
+        // so the real-time CoreAudio mic tap never stalls during simultaneous double-talk bursts.
         let ts = UInt32(truncatingIfNeeded: UInt64(Date().timeIntervalSince1970 * 1000))
-        for (seq, chunk) in chunksToSend {
-            if let packet = cipher.encryptFrame(pcmPayload: chunk, sequence: seq, timestampMs: ts) {
-                activeConn.send(content: packet, completion: .contentProcessed { _ in })
+        txQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillRunning = self.running && self.connection === activeConn
+            self.stateLock.unlock()
+            guard stillRunning else { return }
+            for (seq, chunk) in chunksToSend {
+                if let packet = self.cipher.encryptFrame(pcmPayload: chunk, sequence: seq, timestampMs: ts) {
+                    activeConn.send(content: packet, completion: .contentProcessed { _ in })
+                }
             }
         }
     }
@@ -1637,7 +1786,7 @@ final class IosUdpAudioBridge {
             }
         }
         if forceCategoryUpdate || !engine.isRunning || session.category != .playAndRecord || session.mode != desiredMode || !session.isInputAvailable {
-            try? session.setPreferredIOBufferDuration(0.02)
+            try? session.setPreferredIOBufferDuration(0.01)
             try? session.setActive(true)
         }
         ensurePreferredMicInput(session)

@@ -189,9 +189,11 @@ struct IosSmsThreadView: View {
     @State private var currentSearchMatchIndex: Int = 0
     @State private var pendingScrollTargetId: String? = nil
     @State private var pendingScrollAnchor: UnitPoint = .top
-    @State private var showCallConfirm: Bool = false
+    @State private var composerHeight: CGFloat = 32
+    @State private var isComposerFocused: Bool = false
+    @ObservedObject private var emojiStore = NotoEmojiStore.shared
+    @StateObject private var composerController = WhatsAppEmojiComposerController()
     @StateObject private var keyboardObserver = KeyboardHeightObserver()
-    @FocusState private var composerFocused: Bool
     @FocusState private var inChatSearchFocused: Bool
 
     private var isNewCompose: Bool {
@@ -452,7 +454,7 @@ struct IosSmsThreadView: View {
                                         replyingTo = msg
                                     }
                                     if !showEmojiTray {
-                                        composerFocused = true
+                                        isComposerFocused = true
                                     }
                                 }
                             ) {
@@ -502,7 +504,7 @@ struct IosSmsThreadView: View {
                                                         replyingTo = msg
                                                     }
                                                     if !showEmojiTray {
-                                                        composerFocused = true
+                                                        isComposerFocused = true
                                                     }
                                                 } label: {
                                                     Label("Reply", systemImage: "arrowshape.turn.up.left")
@@ -608,7 +610,6 @@ struct IosSmsThreadView: View {
                     inChatSearchText = ""
                     currentSearchMatchIndex = 0
                     inChatSearchFocused = false
-                    showCallConfirm = false
                     let resolved = ActorClient.threadMatchKey(activeAddress)
                     if client.activeThreadKey == resolved {
                         client.activeThreadKey = nil
@@ -633,7 +634,7 @@ struct IosSmsThreadView: View {
                         }
                     }
                 }
-                .onChange(of: composerFocused) { focused in
+                .onChange(of: isComposerFocused) { focused in
                     if focused && showEmojiTray {
                         showEmojiTray = false
                     }
@@ -716,9 +717,9 @@ struct IosSmsThreadView: View {
                         CallHaptics.controlTap()
                         if showEmojiTray {
                             showEmojiTray = false
-                            composerFocused = true
+                            isComposerFocused = true
                         } else {
-                            composerFocused = false
+                            isComposerFocused = false
                             showEmojiTray = true
                         }
                     } label: {
@@ -730,17 +731,22 @@ struct IosSmsThreadView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(showEmojiTray ? "Show keyboard" : "Show emojis")
 
-                    TextField("Message", text: $draft, axis: .vertical)
-                        .lineLimit(1...5)
-                        .focused($composerFocused)
-                        .simultaneousGesture(
-                            TapGesture().onEnded {
-                                if showEmojiTray {
-                                    showEmojiTray = false
-                                    composerFocused = true
-                                }
+                    WhatsAppEmojiComposerTextView(
+                        text: $draft,
+                        isFocused: $isComposerFocused,
+                        measuredHeight: $composerHeight,
+                        controller: composerController,
+                        placeholder: "Message",
+                        emojiReady: emojiStore.isReady,
+                        maxLines: 5,
+                        onUserTap: {
+                            if showEmojiTray {
+                                showEmojiTray = false
+                                isComposerFocused = true
                             }
-                        )
+                        }
+                    )
+                    .frame(height: max(30, composerHeight))
 
                     // In-chat SIM selector inside the right side of the text box before Send
                     Menu {
@@ -806,12 +812,10 @@ struct IosSmsThreadView: View {
                 WhatsAppAndroidEmojiTray(
                     trayHeight: keyboardObserver.trayContentHeight,
                     onInsertEmoji: { emoji in
-                        draft.append(emoji)
+                        composerController.insertEmoji(emoji)
                     },
                     onBackspace: {
-                        if !draft.isEmpty {
-                            draft.removeLast()
-                        }
+                        composerController.deleteBackward()
                     }
                 )
             }
@@ -837,7 +841,7 @@ struct IosSmsThreadView: View {
                     if isDialable {
                         Button {
                             CallHaptics.controlTap()
-                            showCallConfirm = true
+                            client.requestCall(activeAddress)
                         } label: {
                             Image(systemName: "phone.fill")
                                 .font(.system(size: 16, weight: .semibold))
@@ -853,7 +857,7 @@ struct IosSmsThreadView: View {
                             showInChatSearch.toggle()
                         }
                         if showInChatSearch {
-                            composerFocused = false
+                            isComposerFocused = false
                             showEmojiTray = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                                 inChatSearchFocused = true
@@ -916,18 +920,6 @@ struct IosSmsThreadView: View {
                     }
                     .accessibilityLabel("Chat options")
                 }
-            }
-        }
-        .alert("Call \(callDisplayName)?", isPresented: $showCallConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Call") {
-                client.placeCall(activeAddress)
-            }
-        } message: {
-            if let name = client.contactName(for: activeAddress), !name.isEmpty {
-                Text(activeAddress)
-            } else {
-                Text("Place a call using your Actual phone?")
             }
         }
     }

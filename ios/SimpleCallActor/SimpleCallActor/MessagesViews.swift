@@ -424,7 +424,6 @@ struct IosMessagesView: View {
     @State private var lockAuthError: String? = nil
     @State private var lockNotice: String? = nil
     @State private var isAuthenticatingLock = false
-    @State private var pendingCallAddress: String? = nil
 
     private func buildThreads(lockedOnly: Bool) -> [SmsThread] {
         var latestByKey: [String: SmsMessageEntry] = [:]
@@ -747,7 +746,7 @@ struct IosMessagesView: View {
                                 }
                                 if canCall {
                                     Button {
-                                        pendingCallAddress = thread.address
+                                        client.requestCall(thread.address)
                                     } label: {
                                         Label("Call", systemImage: "phone")
                                     }
@@ -866,27 +865,6 @@ struct IosMessagesView: View {
             } message: {
                 Text(lockAuthError ?? "")
             }
-            .alert(
-                "Call \(pendingCallAddress.map { client.contactName(for: $0) ?? $0 } ?? "")?",
-                isPresented: Binding(
-                    get: { pendingCallAddress != nil },
-                    set: { if !$0 { pendingCallAddress = nil } }
-                )
-            ) {
-                Button("Cancel", role: .cancel) { pendingCallAddress = nil }
-                Button("Call") {
-                    if let target = pendingCallAddress {
-                        pendingCallAddress = nil
-                        client.placeCall(target)
-                    }
-                }
-            } message: {
-                if let addr = pendingCallAddress, let name = client.contactName(for: addr), !name.isEmpty {
-                    Text(addr)
-                } else {
-                    Text("Place a call using your Actual phone?")
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Menu {
@@ -935,7 +913,6 @@ struct IosLockedChatsView: View {
 
     @State private var navPath: [String] = []
     @State private var didOpenInitial = false
-    @State private var pendingCallAddress: String? = nil
 
     private var lockedThreads: [SmsThread] {
         var latestByKey: [String: SmsMessageEntry] = [:]
@@ -1024,7 +1001,7 @@ struct IosLockedChatsView: View {
                                     }
                                     if canCall {
                                         Button {
-                                            pendingCallAddress = thread.address
+                                            client.requestCall(thread.address)
                                         } label: {
                                             Label("Call", systemImage: "phone")
                                         }
@@ -1065,27 +1042,6 @@ struct IosLockedChatsView: View {
                         if !didOpenInitial, let target = initialThreadAddress, !target.isEmpty, client.isThreadLocked(address: target) {
                             didOpenInitial = true
                             navPath = [target]
-                        }
-                    }
-                    .alert(
-                        "Call \(pendingCallAddress.map { client.contactName(for: $0) ?? $0 } ?? "")?",
-                        isPresented: Binding(
-                            get: { pendingCallAddress != nil },
-                            set: { if !$0 { pendingCallAddress = nil } }
-                        )
-                    ) {
-                        Button("Cancel", role: .cancel) { pendingCallAddress = nil }
-                        Button("Call") {
-                            if let target = pendingCallAddress {
-                                pendingCallAddress = nil
-                                client.placeCall(target)
-                            }
-                        }
-                    } message: {
-                        if let addr = pendingCallAddress, let name = client.contactName(for: addr), !name.isEmpty {
-                            Text(addr)
-                        } else {
-                            Text("Place a call using your Actual phone?")
                         }
                     }
                 }

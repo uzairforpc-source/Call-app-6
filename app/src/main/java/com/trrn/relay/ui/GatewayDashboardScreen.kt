@@ -250,15 +250,16 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Always-On Hotspot Bridge", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Always-On Hotspot Bridge (Locked ON)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Keeps this phone's Hotspot ON so your Actor phone connects privately over the direct Hotspot bridge (same-Wi-Fi pairing is disabled to prevent LAN exposure). Upstream Wi-Fi or Mobile Data stays bridged through the Hotspot.",
+                                    "Permanently keeps this phone's Hotspot ON and automatically turns it back on even if turned off manually, so your iPhone stays bonded over the private Hotspot bridge. Upstream Wi-Fi or Mobile Data stays bridged through the Hotspot.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )
                             }
                             Switch(
-                                checked = state.autoNetworkRecoveryEnabled,
+                                checked = true,
+                                enabled = false,
                                 onCheckedChange = onToggleAutoNetwork
                             )
                         }

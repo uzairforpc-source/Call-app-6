@@ -171,6 +171,7 @@ enum ActorStorageKeys {
     static let lastSyncedSmsTs = "actor_last_synced_sms_ts"
     static let lastSyncedCallLogTs = "actor_last_synced_call_log_ts"
     static let simSlot = "actor_selected_sim"
+    static let askSimBeforeCall = "actor_ask_sim_before_call"
     static let aecEnabled = "actor_aec_enabled"
     static let micBoostEnabled = "actor_mic_boost_enabled"
     static let voiceBoostPercent = "actor_voice_boost_percent"
@@ -204,6 +205,13 @@ enum ActorStorageKeys {
     static let appAccentTheme = "actor_app_accent_theme"
 }
 
+struct PendingCallPrompt: Identifiable, Equatable {
+    let id = UUID()
+    let number: String
+    let displayName: String
+    let suggestedSlot: Int
+}
+
 @MainActor
 final class ActorClient: ObservableObject {
     @Published var isBound: Bool = false
@@ -235,6 +243,8 @@ final class ActorClient: ObservableObject {
 
     @Published var simSlots: [SimSlotInfo] = SimSlotInfo.defaults
     @Published var selectedSimSlot: Int = 0
+    @Published var askSimBeforeCall: Bool = true
+    @Published var pendingCallSimPrompt: PendingCallPrompt? = nil
     @Published var recents: [RecentCallEntry] = []
     @Published var contacts: [ContactEntry] = []
     @Published var smsMessages: [SmsMessageEntry] = []
@@ -508,6 +518,11 @@ final class ActorClient: ObservableObject {
         self.peerDeviceId = savedPeerId
         self.peerDeviceName = savedPeerName
         self.selectedSimSlot = defaults.integer(forKey: Keys.simSlot)
+        if defaults.object(forKey: Keys.askSimBeforeCall) != nil {
+            self.askSimBeforeCall = defaults.bool(forKey: Keys.askSimBeforeCall)
+        } else {
+            self.askSimBeforeCall = true
+        }
         self.blockedNumbers = defaults.stringArray(forKey: Keys.blockedNumbers) ?? []
         self.pinnedThreadKeys = defaults.stringArray(forKey: Keys.pinnedThreads) ?? []
         self.lockedThreadKeys = defaults.stringArray(forKey: Keys.lockedThreads) ?? []
@@ -1343,6 +1358,29 @@ final class ActorClient: ObservableObject {
     func selectSimSlot(_ slot: Int) {
         selectedSimSlot = slot
         defaults.set(slot, forKey: Keys.simSlot)
+    }
+
+    func toggleAskSimBeforeCall(_ enabled: Bool) {
+        askSimBeforeCall = enabled
+        defaults.set(enabled, forKey: Keys.askSimBeforeCall)
+    }
+
+    func simDisplayName(for sim: SimSlotInfo) -> String {
+        let trimmedCarrier = sim.carrier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sim.ready {
+            return "\(sim.label) (No SIM)"
+        }
+        if !trimmedCarrier.isEmpty &&
+            trimmedCarrier.caseInsensitiveCompare("No SIM") != .orderedSame &&
+            trimmedCarrier.caseInsensitiveCompare(sim.label) != .orderedSame {
+            return "\(sim.label) — \(trimmedCarrier)"
+        }
+        return sim.label
+    }
+
+    func callableSimSlots() -> [SimSlotInfo] {
+        let ready = simSlots.filter { $0.ready }
+        return ready.isEmpty ? simSlots : ready
     }
 
     func toggleMute() {
@@ -3716,7 +3754,7 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    func placeCall(_ rawNumber: String) {
+    func requestCall(_ rawNumber: String, preferredSimSlot: Int? = nil) {
         let cleaned = EmergencyGuard.sanitize(rawNumber)
         guard !cleaned.isEmpty else {
             errorBanner = "Enter a phone number to call."
@@ -3743,6 +3781,49 @@ final class ActorClient: ObservableObject {
         guard callState == .idle else {
             return
         }
+        if askSimBeforeCall {
+            let display = contactName(for: cleaned) ?? cleaned
+            pendingCallSimPrompt = PendingCallPrompt(
+                number: cleaned,
+                displayName: display,
+                suggestedSlot: preferredSimSlot ?? selectedSimSlot
+            )
+            return
+        }
+        placeCall(cleaned, simSlot: preferredSimSlot)
+    }
+
+    func placeCall(_ rawNumber: String, simSlot: Int? = nil) {
+        let cleaned = EmergencyGuard.sanitize(rawNumber)
+        guard !cleaned.isEmpty else {
+            errorBanner = "Enter a phone number to call."
+            return
+        }
+        if EmergencyGuard.isUssdCode(cleaned) {
+            runUssdCode(cleaned)
+            return
+        }
+        if EmergencyGuard.isEmergencyNumber(cleaned) {
+            errorBanner = "Emergency numbers (\(cleaned)) cannot be placed through relay. Use your iPhone emergency dialer directly."
+            return
+        }
+        guard connectionState == .connected,
+              isSocketAlive,
+              let task = webSocketTask,
+              task.state == .running else {
+            errorBanner = "Not connected to your Actual phone."
+            if isBound && !isManualUnpair && connectionState != .reconnecting && connectionState != .connecting {
+                startDiscovery()
+            }
+            return
+        }
+        guard callState == .idle else {
+            return
+        }
+        if let simSlot {
+            selectSimSlot(simSlot)
+        }
+        let targetSlot = simSlot ?? selectedSimSlot
         if pendingHangupOnReconnect {
             // Do not permanently lock dialing if a previous hangup ack was missed while already connected
             clearPendingHangup()
@@ -3791,7 +3872,7 @@ final class ActorClient: ObservableObject {
                 type: "DIAL",
                 deviceId: deviceId,
                 number: cleaned,
-                simSlot: selectedSimSlot,
+                simSlot: targetSlot,
                 requestId: reqId
             )
         ) { [weak self] error in

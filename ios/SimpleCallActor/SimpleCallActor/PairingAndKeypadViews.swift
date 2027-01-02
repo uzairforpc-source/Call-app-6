@@ -243,7 +243,7 @@ struct IosKeypadView: View {
                             HStack(spacing: 10) {
                                 Button {
                                     dialNumber = entry.phone
-                                    client.placeCall(entry.phone)
+                                    client.requestCall(entry.phone)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(entry.name)
@@ -271,7 +271,7 @@ struct IosKeypadView: View {
                                 .accessibilityLabel("Message \(entry.name)")
 
                                 Button {
-                                    client.placeCall(entry.phone)
+                                    client.requestCall(entry.phone)
                                 } label: {
                                     Image(systemName: "phone.fill")
                                         .font(.caption)
@@ -368,7 +368,7 @@ struct IosKeypadView: View {
                     .frame(width: 78, height: 78)
 
                 Button {
-                    client.placeCall(dialNumber)
+                    client.requestCall(dialNumber)
                 } label: {
                     Image(systemName: "phone.fill")
                         .font(.system(size: 30))

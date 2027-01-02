@@ -2,15 +2,15 @@
 
 Simple Call bridges a rooted dual-SIM Android phone (holding the SIM cards) with a native iPhone app over the Android phone's Hotspot bridge. Calls, SMS/OTP messages, contacts, call logs, device controls, and live screen mirroring stay local and encrypted.
 
-- **Android Gateway (`app/`)** — Kotlin + Jetpack Compose app (`applicationId`: `com.trrn.relay`, version `3.0.8` / build `39`) running encrypted WebSocket signaling (`SIG_ENC v1`) on port `47800`, directional AES-256-GCM UDP audio (Opus / IMA ADPCM / PCM) on port `47804`, and TCP screen mirroring on port `47806`.
-- **iOS Companion App (`ios/SimpleCallActor/`)** — Native Swift + SwiftUI + CallKit + AppIntents app (`com.trrn.relay.actor`, version `3.0.8` / build `39`) with in-place Control Center controls, Home Screen widgets, Keychain-backed pairing storage, and a compressed HD WebP WhatsApp-style emoji pack (`whatsapp_emoji_sheet.webp`).
+- **Android Gateway (`app/`)** — Kotlin + Jetpack Compose app (`applicationId`: `com.trrn.relay`, version `3.2.1` / build `43`) running encrypted WebSocket signaling (`SIG_ENC v1`) on port `47800`, directional AES-256-GCM UDP audio (native C `libopus` / Concentus fallback / IMA ADPCM / PCM) on port `47804`, and TCP screen mirroring on port `47806`.
+- **iOS Companion App (`ios/SimpleCallActor/`)** — Native Swift + SwiftUI + CallKit + AppIntents app (`com.trrn.relay.actor`, version `3.2.1` / build `43`) with in-place Control Center controls, Home Screen widgets, Keychain-backed pairing storage, and a compressed HD WebP WhatsApp-style emoji pack (`whatsapp_emoji_sheet.webp`).
 - **Magisk Module (`magisk/`)** — Privileged permission and whitelist overlay for `com.trrn.relay` (grants `CAPTURE_AUDIO_OUTPUT`, `MODIFY_AUDIO_ROUTING`, and `MODIFY_PHONE_STATE`).
 
 ---
 
 ## Repository Layout
 
-- `app/` — Android Gateway/Terminal app (Kotlin, Jetpack Compose, C ALSA mixer helper `app/src/main/cpp/trrn_mixer.c`, restart receiver, and persisted watchdog job)
+- `app/` — Android Gateway/Terminal app (Kotlin, Jetpack Compose, C ALSA mixer helper `app/src/main/cpp/trrn_mixer.c`, native `libopus` JNI wrapper `app/src/main/cpp/trrn_opus_jni.c`, restart receiver, and persisted watchdog job)
 - `ios/SimpleCallActor/` — Native iPhone app, CallKit integration, H.264 mirror viewer, `WhatsAppEmojiText.swift` emoji renderer, and `MessagesWidget` / Control Center extension
 - `magisk/` — Magisk module files matching `com.trrn.relay`
 - `.github/workflows/` — GitHub Actions CI workflows for building Android APK and iOS IPA artifacts

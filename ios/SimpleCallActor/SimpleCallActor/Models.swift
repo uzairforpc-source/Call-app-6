@@ -1004,12 +1004,90 @@ enum EmergencyGuard {
     }
 }
 
+struct AdaptiveOpusTarget: Equatable {
+    let bitrateBps: Int32
+    let packetLossPercent: Int32
+    let complexity: Int32
+}
+
+final class AdaptiveOpusController {
+    private let minUpdateIntervalSec: CFTimeInterval = 1.0
+    private var receivedInWindow: Int = 0
+    private var lostInWindow: Int = 0
+    private var windowStartAt: CFTimeInterval = 0
+    private var lastUpdateAt: CFTimeInterval = 0
+    private var smoothedLossPct: Double = 0.0
+    private(set) var currentTarget = AdaptiveOpusTarget(bitrateBps: 28_000, packetLossPercent: 20, complexity: 5)
+
+    func reset() {
+        receivedInWindow = 0
+        lostInWindow = 0
+        windowStartAt = 0
+        lastUpdateAt = 0
+        smoothedLossPct = 0.0
+        currentTarget = AdaptiveOpusTarget(bitrateBps: 28_000, packetLossPercent: 20, complexity: 5)
+    }
+
+    func recordWindow(received: Int, lost: Int, smoothedJitterMs: Double, now: CFTimeInterval) -> AdaptiveOpusTarget? {
+        if windowStartAt == 0 {
+            windowStartAt = now
+        }
+        receivedInWindow += max(0, received)
+        lostInWindow += max(0, lost)
+
+        let total = receivedInWindow + lostInWindow
+        let elapsed = now - windowStartAt
+        guard total >= 12 && elapsed >= 0.5 else { return nil }
+        guard total >= 40 || elapsed >= minUpdateIntervalSec else { return nil }
+
+        let instLossPct = (Double(lostInWindow) / Double(total)) * 100.0
+        let prevLossPct = smoothedLossPct
+        let alpha = instLossPct > prevLossPct ? 0.50 : 0.25
+        smoothedLossPct = min(45.0, max(0.0, prevLossPct + alpha * (instLossPct - prevLossPct)))
+        let worseningFast = (instLossPct - prevLossPct >= 6.0) && (total >= 16)
+
+        receivedInWindow = 0
+        lostInWindow = 0
+        windowStartAt = now
+
+        let next = Self.selectTarget(lossPct: smoothedLossPct, jitterMs: smoothedJitterMs)
+        let sinceLast = now - lastUpdateAt
+        guard next != currentTarget else { return nil }
+        if lastUpdateAt > 0 && sinceLast < minUpdateIntervalSec && !worseningFast {
+            return nil
+        }
+
+        currentTarget = next
+        lastUpdateAt = now
+        return next
+    }
+
+    static func selectTarget(lossPct: Double, jitterMs: Double) -> AdaptiveOpusTarget {
+        if lossPct >= 20.0 {
+            return AdaptiveOpusTarget(bitrateBps: 20_000, packetLossPercent: 35, complexity: 4)
+        } else if lossPct >= 12.0 {
+            return AdaptiveOpusTarget(bitrateBps: 22_000, packetLossPercent: 28, complexity: 5)
+        } else if lossPct >= 6.0 {
+            return AdaptiveOpusTarget(bitrateBps: 26_000, packetLossPercent: 20, complexity: 5)
+        } else if lossPct >= 2.0 || jitterMs >= 16.0 {
+            return AdaptiveOpusTarget(bitrateBps: 30_000, packetLossPercent: 12, complexity: 5)
+        } else if jitterMs < 8.0 {
+            return AdaptiveOpusTarget(bitrateBps: 36_000, packetLossPercent: 5, complexity: 5)
+        } else {
+            return AdaptiveOpusTarget(bitrateBps: 32_000, packetLossPercent: 8, complexity: 5)
+        }
+    }
+}
+
 final class OpusCodec {
     private let sampleRate: Int32
     private let channels: Int32
     private let frameSamples: Int32
     private let encLock = NSLock()
     private let decLock = NSLock()
+    private var currentBitrateBps: Int32 = 28_000
+    private var currentComplexity: Int32 = 5
+    private var currentPacketLossPct: Int32 = 20
 
     #if canImport(Copus)
     private var encoder: OpaquePointer?
@@ -1038,7 +1116,7 @@ final class OpusCodec {
             opus_encoder_destroy(ptr)
             self.encoder = nil
         } else if let enc = self.encoder {
-            Self.applyVoiceEncoderSettings(enc)
+            Self.applyVoiceEncoderSettings(enc, bitrateBps: currentBitrateBps, complexity: currentComplexity, packetLossPerc: currentPacketLossPct)
         }
 
         var decErr: Int32 = 0
@@ -1057,6 +1135,25 @@ final class OpusCodec {
         }
         if let dec = decoder {
             opus_decoder_destroy(dec)
+        }
+        #endif
+    }
+
+    func configureAdaptive(bitrateBps: Int32, packetLossPercent: Int32, complexity: Int32) {
+        let br = min(40_000, max(16_000, bitrateBps))
+        let loss = min(45, max(0, packetLossPercent))
+        let cx = min(8, max(3, complexity))
+        encLock.lock()
+        defer { encLock.unlock() }
+        if br == currentBitrateBps && loss == currentPacketLossPct && cx == currentComplexity {
+            return
+        }
+        currentBitrateBps = br
+        currentPacketLossPct = loss
+        currentComplexity = cx
+        #if canImport(Copus)
+        if let enc = encoder {
+            Self.applyVoiceEncoderSettings(enc, bitrateBps: br, complexity: cx, packetLossPerc: loss)
         }
         #endif
     }
@@ -1181,14 +1278,19 @@ final class OpusCodec {
     }
 
     func reset() {
-        #if canImport(Copus)
         encLock.lock()
+        currentBitrateBps = 28_000
+        currentComplexity = 5
+        currentPacketLossPct = 20
+        #if canImport(Copus)
         if let enc = encoder {
             _ = opus_encoder_init(enc, sampleRate, channels, Int32(OPUS_APPLICATION_VOIP))
-            Self.applyVoiceEncoderSettings(enc)
+            Self.applyVoiceEncoderSettings(enc, bitrateBps: currentBitrateBps, complexity: currentComplexity, packetLossPerc: currentPacketLossPct)
         }
+        #endif
         encLock.unlock()
 
+        #if canImport(Copus)
         decLock.lock()
         if let dec = decoder {
             _ = opus_decoder_init(dec, sampleRate, channels)
@@ -1198,12 +1300,17 @@ final class OpusCodec {
     }
 
     #if canImport(Copus)
-    private static func applyVoiceEncoderSettings(_ enc: OpaquePointer) {
+    private static func applyVoiceEncoderSettings(
+        _ enc: OpaquePointer,
+        bitrateBps: Int32,
+        complexity: Int32,
+        packetLossPerc: Int32
+    ) {
         _ = trrn_opus_configure_voice_encoder(
             UnsafeMutableRawPointer(enc),
-            24_000,
-            5,
-            15,
+            bitrateBps,
+            complexity,
+            packetLossPerc,
             1
         )
     }
@@ -1289,6 +1396,10 @@ final class UdpAudioCipher {
     func resetReplayWindow() {
         replayWindow.reset()
         opusCodec.reset()
+    }
+
+    func updateAdaptiveOpus(bitrateBps: Int32, packetLossPercent: Int32, complexity: Int32) {
+        opusCodec.configureAdaptive(bitrateBps: bitrateBps, packetLossPercent: packetLossPercent, complexity: complexity)
     }
 
     func encryptFrame(

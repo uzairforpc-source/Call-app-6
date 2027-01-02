@@ -401,6 +401,16 @@ class UdpAudioCipher(
         opusCodec.reset()
     }
 
+    fun updateAdaptiveOpus(bitrateBps: Int, packetLossPercent: Int, complexity: Int) {
+        opusCodec.configureAdaptive(bitrateBps, packetLossPercent, complexity)
+    }
+
+    fun isUsingNativeOpus(): Boolean = opusCodec.isUsingNative()
+
+    fun close() {
+        opusCodec.close()
+    }
+
     fun encryptFrame(
         pcmPayload: ByteArray,
         sequence: Int,

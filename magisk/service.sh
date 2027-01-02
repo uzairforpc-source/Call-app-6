@@ -35,10 +35,17 @@ device_config put activity_manager_native_boot use_freezer true >/dev/null 2>&1 
 cmd appops set "$PKG" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true
 cmd appops set "$PKG" CHANGE_WIFI_STATE allow >/dev/null 2>&1 || true
 
-# Keep Wi-Fi and hotspot interfaces awake and low-latency when screen is locked
+# Keep Wi-Fi and hotspot interfaces awake and low-latency when screen is locked, and prevent Hotspot auto-timeout
 settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
+settings put global soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+settings put secure soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+settings put system soft_ap_timeout_enabled 0 >/dev/null 2>&1 || true
+if ! dumpsys tethering 2>/dev/null | grep -qiE "TETHERING_STATE_TETHERED|ap0|softap|swlan"; then
+  cmd connectivity start-tethering wifi >/dev/null 2>&1 || true
+fi
 if command -v iw >/dev/null 2>&1; then
-  for IFACE in wlan0 ap0; do
+  IW_IFACES=$( { iw dev 2>/dev/null | awk '/Interface /{print $2}'; printf '%s\n' wlan0 wlan1 ap0 ap1 swlan0 softap0; } | awk 'NF' | sort -u )
+  for IFACE in $IW_IFACES; do
     iw dev "$IFACE" set power_save off >/dev/null 2>&1 || true
   done
 fi

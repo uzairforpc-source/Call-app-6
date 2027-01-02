@@ -34,8 +34,8 @@ class SmartNetworkManager(
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private var monitorJob: Job? = null
     private val hotspotActive = AtomicBoolean(false)
-    private val forcedHotspotPinUntilOtherNetwork = AtomicBoolean(false)
-    @Volatile private var forcedHotspotUntilMs = 0L
+    private val callIsolationActive = AtomicBoolean(false)
+    private val lowLatencyRunning = AtomicBoolean(false)
     @Volatile private var activeHotspotBand: String = "2.4ghz"
     @Volatile private var preferredHotspotBand: String = "2.4ghz"
     private var lastHotspotRetryMs = 0L
@@ -48,24 +48,55 @@ class SmartNetworkManager(
     @Volatile private var cachedHotspotCreds: Pair<String, String>? = null
     private val wakeSignal = AtomicBoolean(false)
     private val networkEpoch = AtomicInteger(0)
-    private val pendingOnData5GhzSwitch = AtomicBoolean(false)
-    @Volatile private var onDataSinceMs: Long = 0L
     @Volatile private var lastDataBandSwitchAttemptMs: Long = 0L
     @Volatile private var lastBandConfigWritten: String = ""
-    @Volatile private var dataSession5GhzDone: Boolean = false
-    @Volatile private var explicitBandSwitchPending: Boolean = false
 
     fun onNetworkChanged() {
         networkEpoch.incrementAndGet()
         cachedRootSsid = null
         lastRootSsidCheckMs = 0L
-        wakeSignal.set(true)
+        if (!callIsolationActive.get()) {
+            wakeSignal.set(true)
+        }
+    }
+
+    /**
+     * Enables/disables Call-Only Hotspot Isolation:
+     * - When active (DIALING/RINGING/ACTIVE), blocks forwarded Wi-Fi and mobile-data packets
+     *   crossing Hotspot interfaces via a dedicated TRRN_CALL_ISO FORWARD chain so the Hotspot
+     *   link stays a dedicated plain voice-call channel with zero background data interruption.
+     * - Local Hotspot WebSocket (:47800), UDP audio (:47804), and Android VoLTE/IMS stay untouched.
+     * - When inactive, removes TRRN_CALL_ISO and restores normal Wi-Fi / Mobile Data sharing.
+     */
+    fun setCallIsolationActive(active: Boolean, detached: Boolean = false) {
+        val changed = callIsolationActive.compareAndSet(!active, active)
+        if (!changed && !active) return
+        if (!RootShell.hasRoot()) return
+        val action = {
+            if (active) {
+                applyCallIsolationRules(true)
+                if (changed) {
+                    onLog("Call-Only Hotspot mode ON — Wi-Fi & mobile data forwarding paused for clean call audio.")
+                }
+                updateStatus("Plain Call Mode (data/Wi-Fi forwarding paused)")
+            } else {
+                applyCallIsolationRules(false)
+                ensureInternetBridgeRules()
+                if (changed) {
+                    onLog("Call ended — restored Hotspot internet sharing.")
+                }
+            }
+            wakeSignal.set(true)
+        }
+        if (detached) {
+            Thread({ runCatching { action() } }, "SimpleCall-IsoReset").start()
+        } else if (changed) {
+            Thread({ runCatching { action() } }, "SimpleCall-CallIso").start()
+        }
     }
 
     fun onCallEnded() {
-        if (pendingOnData5GhzSwitch.get()) {
-            wakeSignal.set(true)
-        }
+        setCallIsolationActive(false)
     }
 
     fun onActorDisconnected() {
@@ -73,10 +104,31 @@ class SmartNetworkManager(
         wakeSignal.set(true)
     }
 
+    /**
+     * Triggered by WIFI_AP_STATE_CHANGED (DISABLED/FAILED) / TETHER_STATE_CHANGED whenever the user
+     * or OS turns Hotspot off manually. Preserves HOTSPOT_RETRY_COOLDOWN_MS to avoid retry storms
+     * and races with intentional teardown / 2.4 GHz band switching.
+     */
+    fun onHotspotTurnedOffExternally() {
+        hotspotActive.set(false)
+        onLog("Hotspot turned off externally — scheduling always-on Hotspot restore.")
+        updateStatus("Restoring Hotspot ON...")
+        wakeSignal.set(true)
+    }
+
+    fun ensureLowLatencyWifiNow() {
+        if (!RootShell.hasRoot()) return
+        if (!lowLatencyRunning.compareAndSet(false, true)) return
+        Thread({
+            try {
+                runCatching { disableWifiPowerSave(forceLowLatency = true) }
+            } finally {
+                lowLatencyRunning.set(false)
+            }
+        }, "SimpleCall-WifiLowLat").start()
+    }
+
     fun forceHotspotForUser(reason: String = "Volume button") {
-        val now = System.currentTimeMillis()
-        forcedHotspotUntilMs = now + FORCED_HOTSPOT_WAIT_MS
-        forcedHotspotPinUntilOtherNetwork.set(true)
         lastHotspotRetryMs = 0L
         onLog("$reason — ensuring always-on Hotspot is active (${preferredHotspotBand.uppercase()} preferred).")
         updateStatus("Ensuring Hotspot ON (${preferredHotspotBand.uppercase()})...")
@@ -89,10 +141,9 @@ class SmartNetworkManager(
 
     fun isFallbackHotspotActive(): Boolean = hotspotActive.get()
 
-    fun isHotspotForcedPinned(): Boolean = forcedHotspotPinUntilOtherNetwork.get()
-
     fun getActiveHotspotBand(): String {
         if (!ActualChecklistHelper.isHotspotActive()) return "off"
+        if (callIsolationActive.get()) return activeHotspotBand
         val detected = detectActiveHotspotBand()
         if (detected.isNotBlank()) {
             activeHotspotBand = detected
@@ -104,10 +155,8 @@ class SmartNetworkManager(
 
     fun setPreferredHotspotBand(@Suppress("UNUSED_PARAMETER") band: String) {
         preferredHotspotBand = "2.4ghz"
-        dataSession5GhzDone = false
         lastDataBandSwitchAttemptMs = 0L
         lastBandConfigWritten = ""
-        explicitBandSwitchPending = true
         lastHotspotRetryMs = 0L
         wakeSignal.set(true)
     }
@@ -307,16 +356,13 @@ class SmartNetworkManager(
             hotspotActive.set(initialHotspot)
             if (initialHotspot) {
                 activeHotspotBand = detectActiveHotspotBand().ifBlank { "2.4ghz" }
+                disableWifiPowerSave(forceLowLatency = isInActiveCall() || isActorConnected())
                 ensureInternetBridgeRules()
                 updateStatus("True-Bond Hotspot ON ($initSsid · ${activeHotspotBand.uppercase()})")
             }
 
             while (isActive) {
                 wakeSignal.set(false)
-                if (!prefs.isAutoNetworkRecoveryEnabled()) {
-                    sleepInterruptibly(8_000L)
-                    continue
-                }
 
                 if (!softApTimeoutDisabled) {
                     disableOsSoftApTimeout()
@@ -326,51 +372,60 @@ class SmartNetworkManager(
                 val osHotspotNow = ActualChecklistHelper.isHotspotActive()
                 hotspotActive.set(osHotspotNow)
 
-                // TRUE-BOND MODEL:
-                // Never turn Wi-Fi OFF when connected over Hotspot, and never turn Hotspot OFF when Wi-Fi is connected.
+                // TRUE-BOND ALWAYS-ON MODEL:
+                // Never turn Wi-Fi OFF when connected over Hotspot, never turn Hotspot OFF when Wi-Fi
+                // is connected, and always bring Hotspot right back ON even if turned off manually.
                 if (osHotspotNow) {
+                    // During live calls, skip heavy su polling (dumpsys wifi / iw dev / iptables)
+                    // so the serialized root shell and CPU stay free for ultra-low-latency audio.
+                    if (callIsolationActive.get() || isInActiveCall()) {
+                        sleepInterruptibly(2_000L)
+                        continue
+                    }
                     val wifiSsid = readCurrentWifiSsid()
-                    val detectedBand = detectActiveHotspotBand()
-                    val band = detectedBand.ifBlank { activeHotspotBand }
-                    activeHotspotBand = band
-                    reconcileHotspotBandForConnection(wifiSsid, detectedBand, now)
                     val (hsSsid, _) = getEffectiveHotspotCredentials()
                     if (now - lastBridgeCheckMs > 18_000L) {
                         lastBridgeCheckMs = now
+                        val detectedBand = detectActiveHotspotBand()
+                        val band = detectedBand.ifBlank { activeHotspotBand }
+                        activeHotspotBand = band
+                        reconcileHotspotBandForConnection(wifiSsid, detectedBand, now)
+                        disableWifiPowerSave(forceLowLatency = isInActiveCall() || isActorConnected())
                         ensureInternetBridgeRules()
                     }
                     val srcLabel = if (!wifiSsid.isNullOrBlank()) "Wi-Fi: $wifiSsid" else "Mobile Data / Standby"
                     if (isActorConnected()) {
-                        updateStatus("Bonded ($hsSsid · ${band.uppercase()}) · $srcLabel")
+                        updateStatus("Bonded ($hsSsid · ${activeHotspotBand.uppercase()}) · $srcLabel")
                     } else {
-                        updateStatus("Hotspot ON ($hsSsid · ${band.uppercase()}) · Waiting for iPhone")
+                        updateStatus("Hotspot ON ($hsSsid · ${activeHotspotBand.uppercase()}) · Waiting for iPhone")
                     }
-                    sleepInterruptibly(6_000L)
-                    continue
-                }
-
-                // Do not disturb radios during an active phone call
-                if (isInActiveCall()) {
                     sleepInterruptibly(3_000L)
                     continue
                 }
 
+                // Hotspot is OFF (manual toggle, OS timeout, or driver reset) — restore immediately
+                // even during a call so the iPhone relay link reconnects without waiting.
                 if (now - lastHotspotRetryMs > HOTSPOT_RETRY_COOLDOWN_MS) {
                     val (hsSsid, hsPass) = getEffectiveHotspotCredentials()
-                    onLog("True-Bond: starting always-on Hotspot ($hsSsid, ${preferredHotspotBand.uppercase()} preferred)...")
-                    updateStatus("Starting Hotspot ($hsSsid)...")
+                    onLog("True-Bond: Hotspot is OFF — restoring always-on Hotspot ($hsSsid, 2.4 GHz)...")
+                    updateStatus("Restoring Hotspot ($hsSsid)...")
                     val ok = enableHotspotPrefer5GhzWithFallback(hsSsid, hsPass)
                     lastHotspotRetryMs = System.currentTimeMillis()
                     if (ok) {
                         hotspotActive.set(true)
-                        ensureInternetBridgeRules()
+                        disableWifiPowerSave(forceLowLatency = isInActiveCall() || isActorConnected())
+                        if (callIsolationActive.get()) {
+                            applyCallIsolationRules(true)
+                        } else {
+                            ensureInternetBridgeRules()
+                        }
                         updateStatus("Hotspot ON ($hsSsid · ${activeHotspotBand.uppercase()})")
                     } else {
                         updateStatus("Retrying Hotspot ON ($hsSsid)...")
                     }
                 }
 
-                sleepInterruptibly(3_000L)
+                sleepInterruptibly(1_500L)
             }
         }
     }
@@ -378,6 +433,9 @@ class SmartNetworkManager(
     fun stop() {
         monitorJob?.cancel()
         monitorJob = null
+        if (callIsolationActive.compareAndSet(true, false)) {
+            Thread({ runCatching { applyCallIsolationRules(false) } }, "SimpleCall-IsoStop").start()
+        }
     }
 
     private suspend fun sleepInterruptibly(totalMs: Long) {
@@ -431,9 +489,6 @@ class SmartNetworkManager(
 
     private fun reconcileHotspotBandForConnection(@Suppress("UNUSED_PARAMETER") wifiSsid: String?, detectedBand: String, now: Long) {
         if (!RootShell.hasRoot()) return
-        onDataSinceMs = 0L
-        dataSession5GhzDone = false
-        pendingOnData5GhzSwitch.set(false)
 
         if (lastBandConfigWritten != "2.4") {
             if (TrrnRootBridgeClient.setHotspotBandOnly(context, "2.4")) {
@@ -442,7 +497,6 @@ class SmartNetworkManager(
         }
 
         if (detectedBand == "2.4ghz") {
-            explicitBandSwitchPending = false
             return
         }
 
@@ -450,7 +504,6 @@ class SmartNetworkManager(
             now - lastDataBandSwitchAttemptMs >= BAND_SWITCH_COOLDOWN_MS
         ) {
             lastDataBandSwitchAttemptMs = now
-            explicitBandSwitchPending = false
             onLog("Switching Hotspot from 5 GHz to locked 2.4 GHz band for stable call audio...")
             switchHotspotToBandSafely("2.4")
         }
@@ -484,14 +537,50 @@ class SmartNetworkManager(
     }
 
     /**
-     * Automatic internet sharing rules (never toggles Android mobile data itself):
-     * - If Wi-Fi (wlan0) is connected, share Wi-Fi to Hotspot clients.
-     * - Otherwise, share Android mobile data (rmnet/ccmni, excluding IMS/VoLTE interfaces)
-     *   strictly when Android mobile data is turned ON.
-     * - Also cleans up stale `wlan1` FORWARD rules when the real SoftAP interface is `ap0`.
+     * Installs or removes the dedicated TRRN_CALL_ISO FORWARD chain so forwarded Wi-Fi and mobile
+     * data packets stop crossing Hotspot interfaces during live calls without touching local
+     * INPUT/OUTPUT (WebSocket :47800, UDP voice :47804) or Android VoLTE/IMS.
      */
+    private fun applyCallIsolationRules(block: Boolean) {
+        if (!RootShell.hasRoot()) return
+        val cmd = if (block) {
+            """
+                PROP_SAP=$(getprop ro.vendor.wifi.sap.interface 2>/dev/null)
+                PROP_TETH=$(getprop wifi.tethering.interface 2>/dev/null)
+                IF_LIST=$(printf '%s\n' ap+ swlan+ softap+ wlan1 "${'$'}PROP_SAP" "${'$'}PROP_TETH" | grep -v '^$' | grep -v '^wlan0$' | sort -u)
+                iptables -N TRRN_CALL_ISO 2>/dev/null || iptables -F TRRN_CALL_ISO 2>/dev/null || true
+                iptables -C FORWARD -j TRRN_CALL_ISO 2>/dev/null || iptables -I FORWARD 1 -j TRRN_CALL_ISO 2>/dev/null || true
+                for I in ${'$'}IF_LIST; do
+                  iptables -A TRRN_CALL_ISO -i "${'$'}I" -j DROP 2>/dev/null || true
+                  iptables -A TRRN_CALL_ISO -o "${'$'}I" -j DROP 2>/dev/null || true
+                done
+                if command -v ip6tables >/dev/null 2>&1; then
+                  ip6tables -N TRRN_CALL_ISO 2>/dev/null || ip6tables -F TRRN_CALL_ISO 2>/dev/null || true
+                  ip6tables -C FORWARD -j TRRN_CALL_ISO 2>/dev/null || ip6tables -I FORWARD 1 -j TRRN_CALL_ISO 2>/dev/null || true
+                  for I in ${'$'}IF_LIST; do
+                    ip6tables -A TRRN_CALL_ISO -i "${'$'}I" -j DROP 2>/dev/null || true
+                    ip6tables -A TRRN_CALL_ISO -o "${'$'}I" -j DROP 2>/dev/null || true
+                  done
+                fi
+            """.trimIndent()
+        } else {
+            """
+                while iptables -D FORWARD -j TRRN_CALL_ISO 2>/dev/null; do :; done
+                iptables -F TRRN_CALL_ISO 2>/dev/null || true
+                iptables -X TRRN_CALL_ISO 2>/dev/null || true
+                if command -v ip6tables >/dev/null 2>&1; then
+                  while ip6tables -D FORWARD -j TRRN_CALL_ISO 2>/dev/null; do :; done
+                  ip6tables -F TRRN_CALL_ISO 2>/dev/null || true
+                  ip6tables -X TRRN_CALL_ISO 2>/dev/null || true
+                fi
+            """.trimIndent()
+        }
+        runSu(cmd)
+    }
+
     private fun ensureInternetBridgeRules() {
         if (!RootShell.hasRoot()) return
+        if (callIsolationActive.get() || isInActiveCall()) return
         val wifiConnected = !readCurrentWifiSsid().isNullOrBlank() && wifiManager?.isWifiEnabled == true
         val shareMobileData = !wifiConnected && isMobileDataEnabledQuick()
         val mobileNatBlock = if (shareMobileData) {
@@ -686,6 +775,42 @@ class SmartNetworkManager(
         return result
     }
 
+    /**
+     * Disables 802.11 power-save on every discovered Wi-Fi & SoftAP interface (wlan0, ap0, swlan0,
+     * softap0, vendor sap iface, etc.) to prevent 20-100ms beacon-sleep jitter spikes during calls.
+     */
+    private fun disableWifiPowerSave(forceLowLatency: Boolean = false) {
+        if (!RootShell.hasRoot()) return
+        val lowLatCmd = if (forceLowLatency) {
+            "cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; " +
+                "cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true; "
+        } else {
+            ""
+        }
+        val cmd = """
+            settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
+            $lowLatCmd
+            IFACES="wlan0 wlan1 ap0 ap1 swlan0 softap0"
+            PROP_SAP=$(getprop ro.vendor.wifi.sap.interface 2>/dev/null)
+            PROP_TETH=$(getprop wifi.tethering.interface 2>/dev/null)
+            [ -n "${'$'}PROP_SAP" ] && IFACES="${'$'}IFACES ${'$'}PROP_SAP"
+            [ -n "${'$'}PROP_TETH" ] && IFACES="${'$'}IFACES ${'$'}PROP_TETH"
+            if command -v iw >/dev/null 2>&1; then
+              IW_IFACES=$(iw dev 2>/dev/null | awk '/Interface /{print $2}')
+              ALL_IFACES=$(printf '%s\n' ${'$'}IW_IFACES ${'$'}IFACES | tr ' ' '\n' | grep -v '^$' | sort -u)
+              for IFACE in ${'$'}ALL_IFACES; do
+                iw dev "${'$'}IFACE" set power_save off >/dev/null 2>&1 || true
+              done
+            elif command -v iwconfig >/dev/null 2>&1; then
+              ALL_IFACES=$(printf '%s\n' ${'$'}IFACES | tr ' ' '\n' | grep -v '^$' | sort -u)
+              for IFACE in ${'$'}ALL_IFACES; do
+                iwconfig "${'$'}IFACE" power off >/dev/null 2>&1 || true
+              done
+            fi
+        """.trimIndent()
+        runSu(cmd)
+    }
+
     private fun disableOsSoftApTimeout() {
         if (!RootShell.hasRoot()) return
         runSu(
@@ -861,9 +986,7 @@ class SmartNetworkManager(
     }
 
     companion object {
-        private const val HOTSPOT_RETRY_COOLDOWN_MS = 2_500L
-        private const val FORCED_HOTSPOT_WAIT_MS = 5 * 60 * 1_000L
-        private const val ON_DATA_5GHZ_DEBOUNCE_MS = 3_000L
+        private const val HOTSPOT_RETRY_COOLDOWN_MS = 2_000L
         private const val BAND_SWITCH_COOLDOWN_MS = 30_000L
     }
 }

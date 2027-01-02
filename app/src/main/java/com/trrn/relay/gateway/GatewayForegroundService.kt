@@ -137,7 +137,7 @@ class GatewayForegroundService : Service() {
 
     private var wsServer: TrrnWebSocketServer? = null
     @Volatile private var udpSocket: DatagramSocket? = null
-    private var udpCipher: UdpAudioCipher? = null
+    @Volatile private var udpCipher: UdpAudioCipher? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var callHighPerfLock: WifiManager.WifiLock? = null
     private val callAntiPowerSaveActive = AtomicBoolean(false)
@@ -179,7 +179,7 @@ class GatewayForegroundService : Service() {
     private var clientWatchdogJob: Job? = null
     @Volatile private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
-    private val udpTxQueue = ArrayBlockingQueue<ByteArray>(8)
+    private val udpTxQueue = ArrayBlockingQueue<ByteArray>(4) // 80ms ceiling for ultra-low call delay
     @Volatile private var udpTxRunning = false
     private var udpTxThread: Thread? = null
 
@@ -225,6 +225,7 @@ class GatewayForegroundService : Service() {
     val state: StateFlow<GatewayDashboardState> = _state.asStateFlow()
 
     private var volumeKeyReceiver: BroadcastReceiver? = null
+    private var hotspotStateReceiver: BroadcastReceiver? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): GatewayForegroundService = this@GatewayForegroundService
@@ -276,6 +277,9 @@ class GatewayForegroundService : Service() {
         audioBridge.onConcealFrame = { udpCipher?.concealFrame() }
         audioBridge.onDecodeRawFrame = { flags, payload -> udpCipher?.decodeRawFrame(flags, payload) }
         audioBridge.onDecodeFecFrame = { flags, payload -> udpCipher?.decodeFecFrame(flags, payload) }
+        audioBridge.onAdaptiveCodecHint = { bitrateBps, lossPct, complexity ->
+            udpCipher?.updateAdaptiveOpus(bitrateBps, lossPct, complexity)
+        }
         TelecomStateRegistry.onWaitingCallChanged = { wNum, wReqId ->
             if (hasCallClientConnected() && !androidLocalCallOnly) {
                 broadcastToCallClients(
@@ -332,6 +336,36 @@ class GatewayForegroundService : Service() {
                 registerReceiver(volReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
                 registerReceiver(volReceiver, filter)
+            }
+        }
+        val hsReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                if (action == "android.net.wifi.WIFI_AP_STATE_CHANGED") {
+                    val apState = intent.getIntExtra("wifi_state", -1)
+                    // Only react to terminal off/failure states (11 = DISABLED, 14 = FAILED), not DISABLING (10)
+                    if (apState == 11 || apState == 14) {
+                        smartNetworkManager?.onHotspotTurnedOffExternally()
+                    }
+                } else if (action == "android.net.conn.TETHER_STATE_CHANGED") {
+                    serviceScope.launch(Dispatchers.IO) {
+                        if (!ActualChecklistHelper.isHotspotActive()) {
+                            smartNetworkManager?.onHotspotTurnedOffExternally()
+                        }
+                    }
+                }
+            }
+        }
+        hotspotStateReceiver = hsReceiver
+        runCatching {
+            val hsFilter = IntentFilter().apply {
+                addAction("android.net.wifi.WIFI_AP_STATE_CHANGED")
+                addAction("android.net.conn.TETHER_STATE_CHANGED")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(hsReceiver, hsFilter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(hsReceiver, hsFilter)
             }
         }
         createNotificationChannel()
@@ -559,11 +593,11 @@ class GatewayForegroundService : Service() {
         )
     }
 
-    fun setAutoNetworkRecoveryEnabled(enabled: Boolean) {
-        prefs.setAutoNetworkRecoveryEnabled(enabled)
+    fun setAutoNetworkRecoveryEnabled(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        prefs.setAutoNetworkRecoveryEnabled(true)
         _state.value = _state.value.copy(
-            autoNetworkRecoveryEnabled = enabled,
-            networkStatusNote = if (enabled) "Always-On Hotspot bridge active" else "Auto Hotspot recovery paused"
+            autoNetworkRecoveryEnabled = true,
+            networkStatusNote = "Always-On Hotspot locked ON (auto-restarts if turned off)"
         )
     }
 
@@ -605,11 +639,13 @@ class GatewayForegroundService : Service() {
         TelecomStateRegistry.isActorConnected = false
         syncDefaultDialerImmediate("pairing reset")
         val (newToken, newCode) = prefs.resetGatewayBinding()
+        val oldCipher = udpCipher
         udpCipher = UdpAudioCipher(
             authToken = newToken,
             sendDirection = UdpDirection.GATEWAY_TO_TERMINAL,
             recvDirection = UdpDirection.TERMINAL_TO_GATEWAY
         )
+        oldCipher?.close()
         val localIp = resolveLocalIpv4Address()
         val pairing = PairingPayload(
             deviceId = _state.value.deviceId,
@@ -641,11 +677,13 @@ class GatewayForegroundService : Service() {
         val primary = slots.firstOrNull { it.ready } ?: slots.firstOrNull()
         val halReport = audioBridge.inspectCapabilities()
 
+        val oldCipher = udpCipher
         udpCipher = UdpAudioCipher(
             authToken = token,
             sendDirection = UdpDirection.GATEWAY_TO_TERMINAL,
             recvDirection = UdpDirection.TERMINAL_TO_GATEWAY
         )
+        oldCipher?.close()
 
         val pairing = PairingPayload(
             deviceId = deviceId,
@@ -1080,7 +1118,7 @@ class GatewayForegroundService : Service() {
                     append("settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true; ")
                     append("device_config put activity_manager_native_boot use_freezer true >/dev/null 2>&1 || true; ")
                     append("echo -800 > /proc/${android.os.Process.myPid()}/oom_score_adj 2>/dev/null || true; ")
-                    append("if command -v iw >/dev/null 2>&1; then for iface in wlan0 ap0; do iw dev \$iface set power_save off >/dev/null 2>&1 || true; done; fi")
+                    append("if command -v iw >/dev/null 2>&1; then for iface in \$(printf '%s\n' \$(iw dev 2>/dev/null | awk '/Interface /{print \$2}') wlan0 wlan1 ap0 ap1 swlan0 softap0 | grep -v '^$' | sort -u); do iw dev \$iface set power_save off >/dev/null 2>&1 || true; done; fi")
                 }
                 RootShell.exec(cmd, timeoutMs = 8_000L)
             }
@@ -1128,7 +1166,7 @@ class GatewayForegroundService : Service() {
                                 "echo -800 > /proc/$pid/oom_score_adj 2>/dev/null || true; " +
                                 "cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; " +
                                 "cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true; " +
-                                "if command -v iw >/dev/null 2>&1; then for iface in wlan0 ap0; do iw dev \$iface set power_save off >/dev/null 2>&1 || true; done; fi",
+                                "if command -v iw >/dev/null 2>&1; then for iface in \$(printf '%s\n' \$(iw dev 2>/dev/null | awk '/Interface /{print \$2}') wlan0 wlan1 ap0 ap1 swlan0 softap0 | grep -v '^$' | sort -u); do iw dev \$iface set power_save off >/dev/null 2>&1 || true; done; fi",
                             timeoutMs = 6_000L
                         )
                     }
@@ -1165,8 +1203,11 @@ class GatewayForegroundService : Service() {
         if (active) {
             callAntiPowerSaveActive.set(true)
             setConnectedLowLatencyPowerSave(true, detached = detached)
+            smartNetworkManager?.setCallIsolationActive(true, detached = detached)
+            smartNetworkManager?.ensureLowLatencyWifiNow()
         } else {
             callAntiPowerSaveActive.set(false)
+            smartNetworkManager?.setCallIsolationActive(false, detached = detached)
             if (detached || !hasCallClientConnected()) {
                 setConnectedLowLatencyPowerSave(false, detached = detached)
             }
@@ -1437,7 +1478,7 @@ class GatewayForegroundService : Service() {
                         if (preferredIp != _state.value.localIp && preferredIp != "127.0.0.1") {
                             _state.value = _state.value.copy(localIp = preferredIp)
                         }
-                        if (hasCallClientConnected()) {
+                        if (hasCallClientConnected() || isCallBusy()) {
                             delay(10_000L)
                             continue
                         }
@@ -1943,6 +1984,8 @@ class GatewayForegroundService : Service() {
     override fun onDestroy() {
         runCatching { volumeKeyReceiver?.let { unregisterReceiver(it) } }
         volumeKeyReceiver = null
+        runCatching { hotspotStateReceiver?.let { unregisterReceiver(it) } }
+        hotspotStateReceiver = null
         TelecomStateRegistry.onEarlyCallAudioGuard = null
         TelecomStateRegistry.onWaitingCallChanged = null
         TelecomStateRegistry.onAudioRouteLeakDetected = null
@@ -1983,6 +2026,8 @@ class GatewayForegroundService : Service() {
         udpTxThread?.interrupt()
         udpTxThread = null
         udpTxQueue.clear()
+        runCatching { udpCipher?.close() }
+        udpCipher = null
         restoreNormalAudioMode()
         runCatching { wsServer?.stop(500) }
         runCatching { udpSocket?.close() }

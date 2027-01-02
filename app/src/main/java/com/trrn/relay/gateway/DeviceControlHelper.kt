@@ -192,15 +192,21 @@ object DeviceControlHelper {
             "mobile_data" -> executeMobileDataToggle(appCtx, boolVal)
             "data_sim" -> executeDataSimSwitch(appCtx, (value?.toIntOrNull() ?: 0).coerceIn(0, 1))
             "hotspot" -> {
-                toggleHotspot(appCtx, boolVal)
+                if (!boolVal) {
+                    if (!ActualChecklistHelper.isHotspotActive()) {
+                        toggleHotspot(appCtx, true)
+                    }
+                    return false to "Hotspot is locked always-on — keeping it active for iPhone relay."
+                }
+                toggleHotspot(appCtx, true)
                 lastHotspotDumpCheckMs = 0L
                 Thread.sleep(500L)
                 val verified = resolveHotspotEnabled(appCtx.getSystemService(WifiManager::class.java))
-                if (verified == boolVal) {
-                    true to (if (verified) "Hotspot turned ON" else "Hotspot turned OFF")
+                if (verified) {
+                    true to "Hotspot turned ON"
                 } else {
                     val savedPass = com.trrn.relay.data.AppPreferences(appCtx).getHotspotPassword()
-                    if (boolVal && savedPass.length < 8) {
+                    if (savedPass.length < 8) {
                         false to "Set a hotspot password (8+ characters) before enabling Hotspot."
                     } else {
                         false to "Hotspot toggle blocked by ROM — open Hotspot settings on Android."
@@ -618,9 +624,8 @@ object DeviceControlHelper {
             val out = runRootOutput(softApCmd)
             return out.contains("started", ignoreCase = true) || out.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()
         } else {
-            val ok = runRoot("cmd connectivity stop-tethering wifi 2>/dev/null; cmd wifi stop-softap 2>/dev/null")
-            val bridgeOk = TrrnRootBridgeClient.setHotspot(context, false, band = "2.4")
-            return ok || bridgeOk
+            // Hotspot is permanently locked ON so the iPhone relay link never drops manually.
+            return ActualChecklistHelper.isHotspotActive()
         }
     }
 

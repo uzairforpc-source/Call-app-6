@@ -85,16 +85,15 @@ struct ActorRootView: View {
                             switch selectedTab {
                             case 0:
                                 IosRecentsView(client: client) { number, slot in
-                                    client.selectSimSlot(slot)
                                     dialNumber = number
-                                    client.placeCall(number)
+                                    client.requestCall(number, preferredSimSlot: slot)
                                 }
                             case 1:
                                 IosContactsView(
                                     client: client,
                                     onCall: { number in
                                         dialNumber = number
-                                        client.placeCall(number)
+                                        client.requestCall(number)
                                     },
                                     onMessage: { number in
                                         pendingSmsAddress = number
@@ -160,6 +159,31 @@ struct ActorRootView: View {
         .onChange(of: client.callState) { next in
             if next == .idle {
                 dialNumber = ""
+            }
+        }
+        .confirmationDialog(
+            client.pendingCallSimPrompt.map { "Call \($0.displayName)" } ?? "Choose SIM",
+            isPresented: Binding(
+                get: { client.pendingCallSimPrompt != nil },
+                set: { if !$0 { client.pendingCallSimPrompt = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: client.pendingCallSimPrompt
+        ) { prompt in
+            ForEach(client.callableSimSlots()) { sim in
+                Button(client.simDisplayName(for: sim)) {
+                    client.pendingCallSimPrompt = nil
+                    client.placeCall(prompt.number, simSlot: sim.slotIndex)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                client.pendingCallSimPrompt = nil
+            }
+        } message: { prompt in
+            if prompt.displayName != prompt.number {
+                Text("Select which SIM to call \(prompt.number)")
+            } else {
+                Text("Select which SIM to place this call from")
             }
         }
     }
